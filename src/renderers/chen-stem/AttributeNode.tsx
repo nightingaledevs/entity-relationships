@@ -8,13 +8,18 @@ type AttributeNodeData = DiagramNodeData & {
   multivalued?: boolean
   lane?: 'north' | 'east' | 'south' | 'west'
   side?: 'north' | 'east' | 'south' | 'west'
+  /** Visual lane of the label and terminal; defaults to the stem side. */
+  labelSide?: 'north' | 'east' | 'south' | 'west'
 }
 
 /** The terminal handle is laid over the visual marker so stems have no gap. */
 type AttributeNodeType = Node<AttributeNodeData, 'attribute'>
 
 export function AttributeNode({ data, selected }: NodeProps<AttributeNodeType>) {
-  const lane = data.side ?? data.lane ?? 'east'
+  const side = data.side ?? data.lane ?? 'east'
+  const lane = data.labelSide ?? side
+  // A north/south label that runs sideways keeps its vertical stem.
+  const sideways = lane !== side
   const terminalHandleStyle: React.CSSProperties = lane === 'east'
     ? { left: 0, top: 6, transform: 'none' }
     : lane === 'west'
@@ -24,7 +29,7 @@ export function AttributeNode({ data, selected }: NodeProps<AttributeNodeType>) 
         : { left: 90, top: 0, bottom: 'auto', transform: 'none' }
   return (
     <div
-      className={`chen-node chen-attribute-node chen-attribute-node--${lane}${data.hasComponents ? ' is-compound' : ''}${data.compoundComponent ? ' is-compound-component' : ''}${data.multivalued ? ' is-multivalued' : ''}${selected || data.selected ? ' is-selected' : ''}`}
+      className={`chen-node chen-attribute-node chen-attribute-node--${lane}${sideways ? ` is-sideways is-stem-${side}` : ''}${data.hasComponents ? ' is-compound' : ''}${data.compoundComponent ? ' is-compound-component' : ''}${data.multivalued ? ' is-multivalued' : ''}${selected || data.selected ? ' is-selected' : ''}`}
       aria-label={`Atributo ${data.label}`}
       style={{ width: 192, height: 24 }}
     >
@@ -36,14 +41,14 @@ export function AttributeNode({ data, selected }: NodeProps<AttributeNodeType>) 
       <Handle
         className={`chen-hidden-handle chen-terminal-handle chen-terminal-handle--${lane}`}
         type="target"
-        position={lane === 'north' ? Position.Bottom : lane === 'east' ? Position.Left : lane === 'south' ? Position.Top : Position.Right}
+        position={side === 'north' ? Position.Bottom : side === 'east' ? Position.Left : side === 'south' ? Position.Top : Position.Right}
         id="target-terminal"
         style={terminalHandleStyle}
       />
       {data.hasComponents && <Handle
         className={`chen-hidden-handle chen-terminal-handle chen-terminal-handle--${lane}`}
         type="source"
-        position={lane === 'north' ? Position.Bottom : lane === 'east' ? Position.Left : lane === 'south' ? Position.Top : Position.Right}
+        position={side === 'north' ? Position.Bottom : side === 'east' ? Position.Left : side === 'south' ? Position.Top : Position.Right}
         id="source-components"
         style={terminalHandleStyle}
       />}

@@ -491,12 +491,62 @@ describe('renderDiagram / Chen-stem', () => {
     })
     const before = renderDiagram(make(['one', 'two', 'three']))
     const after = renderDiagram(make(['one', 'three']))
-    const beforeThree = before.nodes.find((node) => node.id.endsWith(':three'))!
+    const step = (rendered: ReturnType<typeof renderDiagram>, id: string) =>
+      rendered.nodes.find((node) => node.id.endsWith(`:${id}`))!.data.step
+    // Pyramid: the middle attribute rises above the outer ones.
+    expect(['one', 'two', 'three'].map((id) => step(before, id))).toEqual([0, 1, 0])
+    expect(['one', 'three'].map((id) => step(after, id))).toEqual([0, 0])
     const afterThree = after.nodes.find((node) => node.id.endsWith(':three'))!
     expect(afterThree.data.side).toBe('north')
-    expect(afterThree.data.step).toBe(1)
-    expect(beforeThree.data.step).toBe(2)
-    expect(afterThree.position.y).toBeGreaterThan(beforeThree.position.y)
+    expect(afterThree.data.labelSide).toBe('east')
+  })
+
+  it.each(['north', 'south'] as const)('keeps long %s labels off every other attribute stem', (side) => {
+    const names = [
+      'fecha_de_nacimiento_completa', 'correo_electronico_principal', 'telefono',
+      'direccion_de_residencia_actual', 'codigo_postal_del_domicilio', 'nombre',
+    ]
+    const attributes = names.map((name, index) => ({ id: `a${index}`, name, key: false, multivalued: index === 2 }))
+    const diagram = baseDiagram({
+      entities: [{ ...entity('person'), attributes }],
+      view: {
+        ...baseDiagram().view,
+        positions: { person: { x: 480, y: 480 } },
+        attributeLayout: Object.fromEntries(attributes.map(({ id }) => [id, { side }])),
+      },
+    })
+    const nodes = renderDiagram(diagram).nodes.filter((node) => node.id.startsWith('attribute:'))
+    expect(nodes).toHaveLength(names.length)
+    type Box = { left: number; right: number; top: number; bottom: number }
+    // Worst case: every label is as wide as its lane allows.
+    const labelBox = (node: typeof nodes[number]): Box => {
+      const { x, y } = node.position
+      const lane = node.data.labelSide
+      if (lane === 'west' || lane === 'east') {
+        const multivalued = Boolean(node.data.multivalued)
+        const top = multivalued ? y + (side === 'north' ? -21 : 27) : y + 3
+        const inset = multivalued ? 32 : 20
+        return lane === 'west'
+          ? { left: x, right: x + ATTRIBUTE_SIZE.width - inset, top, bottom: top + 18 }
+          : { left: x + inset, right: x + ATTRIBUTE_SIZE.width, top, bottom: top + 18 }
+      }
+      return side === 'north'
+        ? { left: x, right: x + ATTRIBUTE_SIZE.width, top: y - 12, bottom: y + 6 }
+        : { left: x, right: x + ATTRIBUTE_SIZE.width, top: y + 18, bottom: y + 36 }
+    }
+    nodes.forEach((labelled) => {
+      const box = labelBox(labelled)
+      nodes.forEach((other) => {
+        if (other === labelled) return
+        const terminal = other.data.terminal as { x: number; y: number }
+        const attachment = other.data.attachment as { x: number; y: number }
+        const stemTop = Math.min(terminal.y, attachment.y)
+        const stemBottom = Math.max(terminal.y, attachment.y)
+        const crosses = terminal.x > box.left && terminal.x < box.right
+          && stemTop < box.bottom && stemBottom > box.top
+        expect(crosses, `${labelled.data.label} crosses the stem of ${other.data.label}`).toBe(false)
+      })
+    })
   })
 
   it('moves attributes away from a side newly occupied by a relationship', () => {
