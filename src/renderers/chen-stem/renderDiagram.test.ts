@@ -18,6 +18,7 @@ import {
   attributeGeometry,
   distributedSlots,
   entityWidth,
+  labelTextWidth,
   ownerBoundaryPoint,
   renderDiagram,
   type OwnerGeometry,
@@ -229,11 +230,144 @@ describe('renderDiagram / Chen-stem', () => {
     expect(edges.find((edge) => edge.source === 'entity:second')?.data).toMatchObject({ cardinality: { min: 0, max: 1 } })
   })
 
+  it('sizes entities in whole pairs of grid cells so connectors leave on the grid', () => {
+    const names = ['A', 'PERSONAL_EMPLEADO', 'CATALOGO_ALIMENTO', 'INTERNATIONAL_ENTERPRISE_ACCOUNT_RECORD', 'ZONA_TEMATICA']
+    names.forEach((name) => expect(entityWidth(name) % (GRID_SIZE * 2), name).toBe(0))
+
+    // An entity directly above its relationship: the connector is one
+    // straight segment, with no half-cell jog between the two centres.
+    const result = renderDiagram(baseDiagram({
+      entities: [{ ...entity('staff'), name: 'PERSONAL_EMPLEADO' }, entity('care')],
+      relationships: [{
+        id: 'serves', name: 'Atiende', attributes: [],
+        participants: [
+          { entityId: 'staff', cardinality: { min: 1, max: 1 } },
+          { entityId: 'care', cardinality: { min: 0, max: 'n' } },
+        ],
+      }],
+      view: {
+        ...baseDiagram().view,
+        positions: { staff: { x: 0, y: 0 }, serves: { x: 72, y: 240 }, care: { x: 480, y: 240 } },
+      },
+    }))
+    const staff = result.nodes.find((node) => node.id === 'entity:staff')!
+    const serves = result.nodes.find((node) => node.id === 'relationship:serves')!
+    expect(staff.position.x + staff.width! / 2).toBe(serves.position.x + RELATION_SIZE.width / 2)
+  })
+
+  it('moves attributes so their labels clear a neighbour that sits close by', () => {
+    // Reduced from a real diagram: TANQUE sits one grid cell from the
+    // Asignado diamond, and both carry north attributes.
+    const diagram = baseDiagram({
+      entities: [
+        {
+          ...entity('tank'), name: 'TANQUE', attributes: [
+            { id: 'tank-id', name: 'tanque_id', key: true },
+            { id: 'capacity', name: 'capacidad_litros', key: false },
+            { id: 'temperature', name: 'temperatura', key: false },
+            { id: 'ph', name: 'pH', key: false },
+          ],
+        },
+        { ...entity('animal'), name: 'ANIMAL' },
+      ],
+      relationships: [{
+        id: 'assigned', name: 'Asignado',
+        attributes: [
+          { id: 'start', name: 'fecha_inicio', key: false },
+          { id: 'end', name: 'fecha_fin', key: false },
+        ],
+        participants: [
+          { entityId: 'animal', cardinality: { min: 1, max: 'n' } },
+          { entityId: 'tank', cardinality: { min: 1, max: 1 } },
+        ],
+      }],
+      view: {
+        ...baseDiagram().view,
+        positions: { tank: { x: 0, y: 384 }, assigned: { x: 216, y: 384 }, animal: { x: 336, y: 384 } },
+        attributeLayout: {
+          'tank-id': { side: 'north' }, capacity: { side: 'north' },
+          temperature: { side: 'south' }, ph: { side: 'south' },
+          start: { side: 'north' }, end: { side: 'south' },
+        },
+      },
+    })
+    const nodes = renderDiagram(diagram).nodes.filter((node) => node.id.startsWith('attribute:'))
+    type Box = { left: number; right: number; top: number; bottom: number }
+    const labelBox = (node: typeof nodes[number]): Box => {
+      const terminal = node.data.terminal as { x: number; y: number }
+      const width = Math.min(ATTRIBUTE_SIZE.width - 20, labelTextWidth(node.data.label))
+      const side = node.data.side
+      const lane = node.data.labelSide
+      if (lane === 'east') return { left: terminal.x + 14, right: terminal.x + 14 + width, top: terminal.y - 9, bottom: terminal.y + 9 }
+      if (lane === 'west') return { left: terminal.x - 14 - width, right: terminal.x - 14, top: terminal.y - 9, bottom: terminal.y + 9 }
+      const cy = side === 'north' ? terminal.y - 21 : terminal.y + 21
+      return { left: terminal.x - width / 2, right: terminal.x + width / 2, top: cy - 9, bottom: cy + 9 }
+    }
+    nodes.forEach((labelled) => {
+      const box = labelBox(labelled)
+      nodes.forEach((other) => {
+        if (other === labelled) return
+        const terminal = other.data.terminal as { x: number; y: number }
+        const attachment = other.data.attachment as { x: number; y: number }
+        const left = Math.min(terminal.x, attachment.x)
+        const right = Math.max(terminal.x, attachment.x)
+        const top = Math.min(terminal.y, attachment.y)
+        const bottom = Math.max(terminal.y, attachment.y)
+        const crosses = left < box.right && right > box.left && top < box.bottom && bottom > box.top
+        expect(crosses, `${labelled.data.label} crosses the stem of ${other.data.label}`).toBe(false)
+        const otherBox = labelBox(other)
+        const overlaps = otherBox.left < box.right && otherBox.right > box.left
+          && otherBox.top < box.bottom && otherBox.bottom > box.top
+        expect(overlaps, `${labelled.data.label} overlaps ${other.data.label}`).toBe(false)
+      })
+    })
+  })
+
+  it('keeps attribute labels off the connectors between entities and relationships', () => {
+    // FAMILIA's east label would run straight across the vertical connector
+    // between ESPECIE (above) and its relationship (below).
+    const diagram = baseDiagram({
+      entities: [
+        { ...entity('family'), name: 'FAMILIA', attributes: [{ id: 'name', name: 'nombre_taxonomico', key: false }] },
+        { ...entity('species'), name: 'ESPECIE' },
+        { ...entity('animal'), name: 'ANIMAL' },
+      ],
+      relationships: [{
+        id: 'belongs', name: 'Pertenece a', attributes: [],
+        participants: [
+          { entityId: 'species', cardinality: { min: 1, max: 1 } },
+          { entityId: 'animal', cardinality: { min: 0, max: 'n' } },
+        ],
+      }],
+      view: {
+        ...baseDiagram().view,
+        positions: { family: { x: 0, y: 0 }, species: { x: 240, y: -240 }, belongs: { x: 288, y: 192 }, animal: { x: 240, y: 432 } },
+        attributeLayout: { name: { side: 'east' } },
+      },
+    })
+    const rendered = renderDiagram(diagram)
+    const node = rendered.nodes.find((candidate) => candidate.id.endsWith(':name'))!
+    const terminal = node.data.terminal as { x: number; y: number }
+    const width = Math.min(ATTRIBUTE_SIZE.width - 20, labelTextWidth('nombre_taxonomico'))
+    const lane = node.data.labelSide
+    const box = lane === 'east'
+      ? { left: terminal.x + 14, right: terminal.x + 14 + width, top: terminal.y - 9, bottom: terminal.y + 9 }
+      : lane === 'west'
+        ? { left: terminal.x - 14 - width, right: terminal.x - 14, top: terminal.y - 9, bottom: terminal.y + 9 }
+        : node.data.side === 'north'
+          ? { left: terminal.x - width / 2, right: terminal.x + width / 2, top: terminal.y - 30, bottom: terminal.y - 12 }
+          : { left: terminal.x - width / 2, right: terminal.x + width / 2, top: terminal.y + 12, bottom: terminal.y + 30 }
+    // ESPECIE (centre x = 336) connects straight down to the diamond.
+    const connectorX = 336
+    const crosses = box.left < connectorX && box.right > connectorX && box.bottom > -144 && box.top < 192
+    expect(crosses).toBe(false)
+  })
+
   it('uses stable typography-aware entity widths rounded to the grid', () => {
     expect(entityWidth('USER')).toBe(ENTITY_SIZE.width)
     const long = entityWidth('INTERNATIONAL_ENTERPRISE_ACCOUNT_RECORD')
     expect(long).toBeGreaterThan(ENTITY_SIZE.width)
-    expect(long % 24).toBe(0)
+    expect(long % (GRID_SIZE * 2)).toBe(0)
     expect(entityWidth('M'.repeat(200))).toBe(MAX_ENTITY_WIDTH)
 
     const result = renderDiagram(baseDiagram({
@@ -270,7 +404,7 @@ describe('renderDiagram / Chen-stem', () => {
       entities: [{
         ...entity('person'),
         attributes: [{
-          id: 'address', name: 'Dirección completa', key: false,
+          id: 'address', name: 'Dirección', key: false,
           components: [
             { id: 'street', name: 'Calle principal', key: false },
             { id: 'city', name: 'Ciudad de residencia', key: false },
