@@ -20,6 +20,7 @@ import {
   entityWidth,
   labelTextWidth,
   ownerBoundaryPoint,
+  planConnector,
   renderDiagram,
   type OwnerGeometry,
 } from './renderDiagram'
@@ -228,6 +229,200 @@ describe('renderDiagram / Chen-stem', () => {
 
     expect(edges.find((edge) => edge.source === 'entity:first')?.data).toMatchObject({ cardinality: { min: 1, max: 'n' } })
     expect(edges.find((edge) => edge.source === 'entity:second')?.data).toMatchObject({ cardinality: { min: 0, max: 1 } })
+  })
+
+  describe('connector planning', () => {
+    const entityBox = (x: number, y: number) => ({ x, y, width: 192, height: 96 })
+    const diamondBox = (x: number, y: number) => ({ x, y, ...RELATION_SIZE })
+
+    it('runs straight, level with the diamond centre, when it lines up with the entity side', () => {
+      // Diamond centre y = 72, inside the entity's 0..96 side.
+      expect(planConnector(entityBox(0, 0), diamondBox(288, 24), true)).toEqual({
+        sourceSide: 'east', targetSide: 'west', sourceShift: 24, targetShift: 0,
+      })
+      expect(planConnector(entityBox(0, 0), diamondBox(48, 288), true)).toEqual({
+        sourceSide: 'south', targetSide: 'north', sourceShift: 0, targetShift: 0,
+      })
+    })
+
+    it('turns once and enters a diagonal diamond through the tip facing the entity', () => {
+      const plan = planConnector(entityBox(0, 0), diamondBox(384, 240), true)
+      expect(plan).toMatchObject({ sourceSide: 'east', targetSide: 'north' })
+      const start = { x: 192, y: 48 }
+      const end = { x: 432, y: 240 }
+      const route = orthogonalRoute(start, end, Position.Right, Position.Top)
+      expect(route).toEqual([start, { x: 432, y: 48 }, end])
+      // The last segment is aligned with the diamond centre (432, 288).
+      expect(route.at(-1)!.x).toBe(route.at(-2)!.x)
+    })
+
+    it('never ends a straight line on the empty corner of a diamond', () => {
+      // Overlapping vertical spans, but the diamond centre (y = 108) is
+      // outside the entity side, so a level line would miss the tip.
+      const plan = planConnector(entityBox(0, 0), diamondBox(288, 60), true)
+      expect(plan.targetShift).toBe(0)
+      expect(['north', 'south']).toContain(plan.targetSide)
+    })
+
+    it('prefers the elbow that leaves attribute sides free', () => {
+      const from = entityBox(0, 0)
+      const to = diamondBox(384, 240)
+      const northIsBusy = (plan: { targetSide: string }) => plan.targetSide === 'north' ? 2 : 0
+      expect(planConnector(from, to, true, northIsBusy)).toMatchObject({ sourceSide: 'south', targetSide: 'west' })
+    })
+
+    it('shares any level line between two entities', () => {
+      // Spans overlap from y = 60 to 84 (inside 12px margins).
+      const plan = planConnector(entityBox(0, 0), entityBox(336, 48))
+      expect(plan.sourceSide).toBe('east')
+      expect(plan.targetSide).toBe('west')
+      expect(48 + plan.sourceShift).toBe(96 + plan.targetShift)
+    })
+
+    it('falls back to the middle-to-middle route when shapes nearly touch', () => {
+      expect(planConnector(entityBox(0, 0), diamondBox(192, 48), true)).toEqual({
+        sourceSide: 'east', targetSide: 'west', sourceShift: 0, targetShift: 0,
+      })
+    })
+
+    it('renders the planned sides and shifts on participant edges', () => {
+      const rendered = renderDiagram(baseDiagram({
+        entities: [entity('animal'), entity('species')],
+        relationships: [{
+          id: 'belongs', name: 'Pertenece a', attributes: [],
+          participants: [
+            { entityId: 'animal', cardinality: { min: 0, max: 'n' } },
+            { entityId: 'species', cardinality: { min: 1, max: 1 } },
+          ],
+        }],
+        view: {
+          ...baseDiagram().view,
+          positions: { animal: { x: 0, y: 0 }, belongs: { x: 384, y: 240 }, species: { x: 336, y: 528 } },
+        },
+      }))
+      const fromAnimal = rendered.edges.find((edge) => edge.source === 'entity:animal')!
+      expect(fromAnimal.sourceHandle).toBe('source-east')
+      expect(fromAnimal.targetHandle).toBe('target-north')
+      // SPECIES sits straight below the diamond: one vertical segment.
+      const fromSpecies = rendered.edges.find((edge) => edge.source === 'entity:species')!
+      expect(fromSpecies.sourceHandle).toBe('source-north')
+      expect(fromSpecies.targetHandle).toBe('target-south')
+      expect(fromSpecies.data?.sourceShift ?? 0).toBe(0)
+    })
+  })
+
+  it('keeps attribute slots off the points where connectors leave a side', () => {
+    expect(distributedSlots(192, 1, [96])).toEqual([72])
+    expect(distributedSlots(192, 3, [96])).not.toContain(96)
+    expect(distributedSlots(96, 2, [48])).toEqual([24, 72])
+    const dense = distributedSlots(96, 6, [48])
+    expect(dense).toHaveLength(6)
+    expect(dense.every((slot) => Math.abs(slot - 48) >= GRID_SIZE / 2)).toBe(true)
+    expect(new Set(dense).size).toBe(6)
+    // Without connectors nothing changes.
+    expect(distributedSlots(192, 3)).toEqual([24, 96, 168])
+  })
+
+  it('never puts an attribute stem on a relationship connector, even when every side is taken', () => {
+    // CENTRO has a relationship on each side, so its attribute must share a
+    // side with a connector. Its stem must still leave from another point.
+    const around = [
+      { id: 'north', position: { x: 48, y: -240 }, other: { x: 0, y: -480 } },
+      { id: 'east', position: { x: 384, y: 0 }, other: { x: 624, y: 0 } },
+      { id: 'south', position: { x: 48, y: 240 }, other: { x: 0, y: 480 } },
+      { id: 'west', position: { x: -288, y: 0 }, other: { x: -624, y: 0 } },
+    ]
+    const diagram = baseDiagram({
+      entities: [
+        { ...entity('hub'), name: 'CENTRO', attributes: [{ id: 'hub-id', name: 'centro_id', key: true }] },
+        ...around.map(({ id }) => entity(`${id}-entity`)),
+      ],
+      relationships: around.map(({ id }) => ({
+        id: `${id}-rel`, name: id, attributes: [],
+        participants: [
+          { entityId: 'hub', cardinality: { min: 1, max: 1 } },
+          { entityId: `${id}-entity`, cardinality: { min: 0, max: 'n' } },
+        ],
+      })),
+      view: {
+        ...baseDiagram().view,
+        positions: {
+          hub: { x: 0, y: 0 },
+          ...Object.fromEntries(around.flatMap(({ id, position, other }) => [[`${id}-rel`, position], [`${id}-entity`, other]])),
+        },
+      },
+    })
+    const rendered = renderDiagram(diagram)
+    const attribute = rendered.nodes.find((node) => node.id.endsWith(':hub-id'))!
+    const attachment = attribute.data.attachment as { x: number; y: number }
+    const hub = rendered.nodes.find((node) => node.id === 'entity:hub')!
+    const middle = attribute.data.side === 'north' || attribute.data.side === 'south'
+      ? { axis: attachment.x, at: hub.position.x + hub.width! / 2 }
+      : { axis: attachment.y, at: hub.position.y + ENTITY_SIZE.height / 2 }
+    expect(Math.abs(middle.axis - middle.at)).toBeGreaterThanOrEqual(GRID_SIZE)
+  })
+
+  it('moves the middle of three attributes off a connector on the same side', () => {
+    // Like ANIMAL: three north attributes and a relationship straight above.
+    const diagram = baseDiagram({
+      entities: [
+        {
+          ...entity('animal'), name: 'ANIMAL', attributes: [
+            { id: 'animal-id', name: 'animal_id', key: true },
+            { id: 'arrival', name: 'fecha_ingreso', key: false },
+            { id: 'origin', name: 'procedencia', key: false },
+          ],
+        },
+        entity('species'),
+      ],
+      relationships: [{
+        id: 'belongs', name: 'Pertenece a', attributes: [],
+        participants: [
+          { entityId: 'animal', cardinality: { min: 0, max: 'n' } },
+          { entityId: 'species', cardinality: { min: 1, max: 1 } },
+        ],
+      }],
+      view: {
+        ...baseDiagram().view,
+        positions: { animal: { x: 0, y: 0 }, belongs: { x: 48, y: -240 }, species: { x: 0, y: -480 } },
+        attributeLayout: { 'animal-id': { side: 'north' }, arrival: { side: 'north' }, origin: { side: 'north' } },
+      },
+    })
+    // Every other side is free, so allocation keeps them off the connector
+    // side altogether; force the shared side by blocking the others.
+    const blocked = {
+      ...diagram,
+      relationships: [
+        ...diagram.relationships,
+        ...['east', 'south', 'west'].map((side) => ({
+          id: `${side}-rel`, name: side, attributes: [],
+          participants: [
+            { entityId: 'animal', cardinality: { min: 1, max: 1 } as const },
+            { entityId: `${side}-entity`, cardinality: { min: 0, max: 'n' } as const },
+          ],
+        })),
+      ],
+      entities: [...diagram.entities, ...['east', 'south', 'west'].map((side) => entity(`${side}-entity`))],
+      view: {
+        ...diagram.view,
+        positions: {
+          ...diagram.view.positions,
+          'east-rel': { x: 384, y: 0 }, 'east-entity': { x: 624, y: 0 },
+          'south-rel': { x: 48, y: 240 }, 'south-entity': { x: 0, y: 480 },
+          'west-rel': { x: -288, y: 0 }, 'west-entity': { x: -624, y: 0 },
+        },
+      },
+    }
+    const rendered = renderDiagram(blocked)
+    const connectorX = 96
+    rendered.nodes.filter((node) => node.id.startsWith('attribute:')).forEach((node) => {
+      const attachment = node.data.attachment as { x: number; y: number }
+      const onNorth = node.data.side === 'north'
+      const onSouth = node.data.side === 'south'
+      const onSide = node.data.side === 'east' || node.data.side === 'west'
+      if (onNorth || onSouth) expect(attachment.x, String(node.data.label)).not.toBe(connectorX)
+      if (onSide) expect(attachment.y, String(node.data.label)).not.toBe(48)
+    })
   })
 
   it('sizes entities in whole pairs of grid cells so connectors leave on the grid', () => {

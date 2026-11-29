@@ -4,7 +4,7 @@ import { generalizationLabel } from '../../domain/types'
 import { GRID_SIZE } from '../../domain/layout'
 import type { AttributeSide, DiagramNodeData, RenderedDiagram } from '../types'
 import { positionForSide, staticHandleId } from './handles'
-import { orthogonalRoute } from './ConnectorEdge'
+import { offsetConnectionPoint, orthogonalRoute } from './ConnectorEdge'
 
 /** Fixed dimensions and spacing follow the shared 24px rhythm. */
 export const ENTITY_SIZE = { width: GRID_SIZE * 8, height: GRID_SIZE * 4 }
@@ -41,6 +41,9 @@ export type OwnerGeometry = {
   width: number
   height: number
   attributes: Attribute[]
+  /** Offsets along each side where connectors leave the owner. Attribute
+   * stems never share these points, so a connector cannot run over them. */
+  connectorSlots?: Partial<Record<AttributeSide, number[]>>
 }
 
 type ViewWithLayout = Diagram['view'] & {
@@ -209,24 +212,60 @@ export function allocateAttributeSides(
 
 /** Distribute attachment points across the usable side. When enough grid
  * slots exist every point is exactly on-grid; dense one-side assignments fall
- * back to even half-grid-margined spacing without collapsing coordinates. */
-export function distributedSlots(ownerSize: number, count: number): number[] {
+ * back to even half-grid-margined spacing without collapsing coordinates.
+ *
+ * `reserved` lists offsets where connectors leave this side. Grid slots on
+ * those points are skipped, so an attribute stem never runs along a
+ * connector; dense sides spread over the free space either side of them. */
+export function distributedSlots(ownerSize: number, count: number, reserved: number[] = []): number[] {
   if (count <= 0) return []
-  if (count === 1) return [Math.round(ownerSize / (GRID_SIZE * 2)) * GRID_SIZE]
+  const clear = (offset: number) => reserved.every((point) => Math.abs(offset - point) >= GRID_SIZE / 2)
 
   const firstUnit = 1
   const lastUnit = Math.max(firstUnit, Math.floor(ownerSize / GRID_SIZE) - 1)
-  const gridCapacity = lastUnit - firstUnit + 1
-  if (count <= gridCapacity) {
-    return Array.from({ length: count }, (_, index) => {
-      const unit = firstUnit + Math.round(index * (lastUnit - firstUnit) / (count - 1))
-      return unit * GRID_SIZE
-    })
+  const units = Array.from({ length: lastUnit - firstUnit + 1 }, (_, index) => (firstUnit + index) * GRID_SIZE)
+  const available = units.filter(clear)
+  if (count === 1) {
+    const middle = Math.round(ownerSize / (GRID_SIZE * 2)) * GRID_SIZE
+    if (clear(middle) || !available.length) return [middle]
+    // Nearest free grid slot to the middle; ties go to the start.
+    return [available.reduce((best, slot) => Math.abs(slot - middle) < Math.abs(best - middle) ? slot : best)]
+  }
+  if (count <= available.length) {
+    return Array.from({ length: count }, (_, index) =>
+      available[Math.round(index * (available.length - 1) / (count - 1))])
   }
 
   const margin = TERMINAL_SIZE / 2
-  const usable = Math.max(0, ownerSize - margin * 2)
-  return Array.from({ length: count }, (_, index) => margin + index * usable / (count - 1))
+  if (!reserved.length) {
+    const usable = Math.max(0, ownerSize - margin * 2)
+    return Array.from({ length: count }, (_, index) => margin + index * usable / (count - 1))
+  }
+  // Free intervals between the margins and the reserved bands, filled
+  // evenly by length.
+  const bands = [...reserved].sort((left, right) => left - right)
+    .map((point) => [point - GRID_SIZE / 2, point + GRID_SIZE / 2] as const)
+  const intervals: Array<[number, number]> = []
+  let cursor = margin
+  bands.forEach(([start, end]) => {
+    if (start > cursor) intervals.push([cursor, Math.min(start, ownerSize - margin)])
+    cursor = Math.max(cursor, end)
+  })
+  if (cursor < ownerSize - margin) intervals.push([cursor, ownerSize - margin])
+  const total = intervals.reduce((sum, [start, end]) => sum + Math.max(0, end - start), 0)
+  if (total <= 0) {
+    const usable = Math.max(0, ownerSize - margin * 2)
+    return Array.from({ length: count }, (_, index) => margin + index * usable / (count - 1))
+  }
+  return Array.from({ length: count }, (_, index) => {
+    let distance = (index + 0.5) * total / count
+    for (const [start, end] of intervals) {
+      const length = Math.max(0, end - start)
+      if (distance <= length) return start + distance
+      distance -= length
+    }
+    return intervals.at(-1)![1]
+  })
 }
 
 /** Exact visible owner boundary for an attribute stem. Relationship points
@@ -334,7 +373,7 @@ export function attributeGeometry(
   layout: { step: number; label: AttributeLabelDirection } = { step: sideIndex, label: 'center' },
 ): AttributeGeometry {
   const ownerSize = side === 'north' || side === 'south' ? owner.width : owner.height
-  const slot = distributedSlots(ownerSize, sideCount)[sideIndex]
+  const slot = distributedSlots(ownerSize, sideCount, owner.connectorSlots?.[side])[sideIndex]
   const step = layout.step
   const attachment = ownerBoundaryPoint(owner, side, slot)
   let terminal: Point
@@ -526,10 +565,265 @@ const ownerRect = (owner: OwnerGeometry): Rect => ({
   height: owner.height,
 })
 
-function connectionSides(
+/** How one participant connector attaches: the side it leaves its entity
+ * by, the side it enters its target by, and how far each attachment sits
+ * from the middle of that side. */
+export type ConnectorPlan = {
+  sourceSide: AttributeSide
+  targetSide: AttributeSide
+  sourceShift: number
+  targetShift: number
+}
+
+type Box = { x: number; y: number; width: number; height: number }
+
+const boxCenter = (box: Box): Point => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 })
+
+/** Choose how a connector joins an entity to a relationship (or, for a
+ * direct strong/weak link, to another entity).
+ *
+ * - When the target's centre lines up with part of the entity's side, the
+ *   connector is a single straight segment leaving the entity level with
+ *   that centre. Two entities may share any level line within both sides.
+ * - Otherwise it makes one elbow and enters the target through the tip
+ *   facing the entity, so its last segment points at the target's centre.
+ *   When both elbows fit, `sideCost` picks the one whose sides carry fewer
+ *   attributes, so a connector does not displace them.
+ * - Only when neither fits (shapes nearly touching) does it fall back to
+ *   the middle-to-middle route with two elbows. */
+export function planConnector(
+  from: Box,
+  to: Box,
+  targetIsDiamond = false,
+  /** Cost of occupying a plan's two sides, used when both elbows fit. */
+  sideCost: (plan: ConnectorPlan) => number = () => 0,
+): ConnectorPlan {
+  const margin = GRID_SIZE / 2
+  const source = boxCenter(from)
+  const target = boxCenter(to)
+  const dx = target.x - source.x
+  const dy = target.y - source.y
+  const horizontalGap = to.x >= from.x + from.width + margin || to.x + to.width <= from.x - margin
+  const verticalGap = to.y >= from.y + from.height + margin || to.y + to.height <= from.y - margin
+
+  // Straight: a level line both ends can share, preferring the target's
+  // centre, then the source's, then the middle of the overlap.
+  const sharedLine = (fromStart: number, fromSize: number, toStart: number, toSize: number, toCenter: number, fromCenter: number) => {
+    const low = Math.max(fromStart + margin, toStart + margin)
+    const high = Math.min(fromStart + fromSize - margin, toStart + toSize - margin)
+    if (low > high) return undefined
+    if (toCenter >= low && toCenter <= high) return toCenter
+    // A diamond can only be entered at its tips, which sit on its centre lines.
+    if (targetIsDiamond) return undefined
+    if (fromCenter >= low && fromCenter <= high) return fromCenter
+    return Math.round((low + high) / 2 / GRID_SIZE) * GRID_SIZE
+  }
+  if (horizontalGap) {
+    const line = sharedLine(from.y, from.height, to.y, to.height, target.y, source.y)
+    if (line !== undefined) {
+      return {
+        sourceSide: dx >= 0 ? 'east' : 'west',
+        targetSide: dx >= 0 ? 'west' : 'east',
+        sourceShift: line - source.y,
+        targetShift: line - target.y,
+      }
+    }
+  }
+  if (verticalGap) {
+    const line = sharedLine(from.x, from.width, to.x, to.width, target.x, source.x)
+    if (line !== undefined) {
+      return {
+        sourceSide: dy >= 0 ? 'south' : 'north',
+        targetSide: dy >= 0 ? 'north' : 'south',
+        sourceShift: line - source.x,
+        targetShift: line - target.x,
+      }
+    }
+  }
+
+  // One elbow: leave horizontally and drop into the top/bottom tip, or
+  // leave vertically and run into the left/right tip.
+  const horizontalFirst = (): ConnectorPlan | undefined => {
+    const elbowClearsSource = dx >= 0 ? target.x >= from.x + from.width + margin : target.x <= from.x - margin
+    const elbowClearsTarget = Math.abs(dy) >= to.height / 2 + margin
+    if (!elbowClearsSource || !elbowClearsTarget) return undefined
+    return { sourceSide: dx >= 0 ? 'east' : 'west', targetSide: dy >= 0 ? 'north' : 'south', sourceShift: 0, targetShift: 0 }
+  }
+  const verticalFirst = (): ConnectorPlan | undefined => {
+    const elbowClearsSource = dy >= 0 ? target.y >= from.y + from.height + margin : target.y <= from.y - margin
+    const elbowClearsTarget = Math.abs(dx) >= to.width / 2 + margin
+    if (!elbowClearsSource || !elbowClearsTarget) return undefined
+    return { sourceSide: dy >= 0 ? 'south' : 'north', targetSide: dx >= 0 ? 'west' : 'east', sourceShift: 0, targetShift: 0 }
+  }
+  // When both elbows fit, take the one that leaves attribute sides free;
+  // otherwise follow the dominant direction.
+  const horizontal = horizontalFirst()
+  const vertical = verticalFirst()
+  if (horizontal && vertical) {
+    const horizontalCost = sideCost(horizontal)
+    const verticalCost = sideCost(vertical)
+    if (horizontalCost !== verticalCost) return horizontalCost < verticalCost ? horizontal : vertical
+  }
+  const elbow = Math.abs(dx) >= Math.abs(dy) ? horizontal ?? vertical : vertical ?? horizontal
+  if (elbow) return elbow
+
+  const sourceSide = sideFor(source, target)
+  return { sourceSide, targetSide: oppositeSide(sourceSide), sourceShift: 0, targetShift: 0 }
+}
+
+/** Point on a box side, moved `shift` along that side from its middle. */
+function sideAttachment(box: Box, side: AttributeSide, shift = 0): Point {
+  if (side === 'north') return { x: box.x + box.width / 2 + shift, y: box.y }
+  if (side === 'south') return { x: box.x + box.width / 2 + shift, y: box.y + box.height }
+  if (side === 'east') return { x: box.x + box.width, y: box.y + box.height / 2 + shift }
+  return { x: box.x, y: box.y + box.height / 2 + shift }
+}
+
+/** A planned participant connector with its exact route. */
+export type ParticipantConnector = ConnectorPlan & {
+  relationshipId: string
+  /** Participant index, or 'direct' for a strong/weak entity-to-entity link. */
+  index: number | 'direct'
+  sourceId: string
+  targetId: string
+  targetKind: 'relationship' | 'entity'
+  recursiveOffset?: number
+  points: Point[]
+}
+
+/** Plan every participant connector once so edges, attribute allocation,
+ * attribute slots and collision checks all agree on where lines run. */
+export function planParticipantConnectors(
   diagram: Diagram,
   entityPositions: Map<string, Point>,
   relationshipPositions: Map<string, Point>,
+  entityWidths: Map<string, number>,
+): ParticipantConnector[] {
+  const entityBox = (id: string): Box | undefined => {
+    const position = entityPositions.get(id)
+    const width = entityWidths.get(id)
+    return position && width ? { ...position, width, height: ENTITY_SIZE.height } : undefined
+  }
+  // Attributes already placed on a side: connectors prefer the elbow that
+  // leaves those sides to them.
+  const attributesOn = new Map<string, number>()
+  const layout = (diagram.view as ViewWithLayout).attributeLayout ?? {}
+  const countSides = (ownerId: string, attributes: Attribute[]) => attributes.forEach((attribute) => {
+    const side = sideAssignment(layout[attribute.id])
+    if (side) attributesOn.set(`${ownerId}:${side}`, (attributesOn.get(`${ownerId}:${side}`) ?? 0) + 1)
+  })
+  diagram.entities.forEach((entity) => countSides(entity.id, entity.attributes))
+  diagram.relationships.forEach((relationship) => countSides(relationship.id, relationship.attributes))
+  const sideCostFor = (sourceId: string, targetId: string) => (plan: ConnectorPlan) =>
+    (attributesOn.get(`${sourceId}:${plan.sourceSide}`) ?? 0) + (attributesOn.get(`${targetId}:${plan.targetSide}`) ?? 0)
+
+  const routeFor = (from: Box, to: Box, plan: ConnectorPlan, recursiveOffset = 0) => {
+    const start = offsetConnectionPoint(sideAttachment(from, plan.sourceSide, plan.sourceShift), positionForSide(plan.sourceSide), recursiveOffset, 'source')
+    const end = offsetConnectionPoint(sideAttachment(to, plan.targetSide, plan.targetShift), positionForSide(plan.targetSide), recursiveOffset, 'target')
+    return orthogonalRoute(start, end, positionForSide(plan.sourceSide), positionForSide(plan.targetSide))
+  }
+  const result: ParticipantConnector[] = []
+  diagram.relationships.forEach((relationship) => {
+    if (isDirectStrongWeakRelationship(diagram, relationship)) {
+      const [first, second] = relationship.participants
+      const from = entityBox(first.entityId)
+      const to = entityBox(second.entityId)
+      if (!from || !to) return
+      const plan = planConnector(from, to, false, sideCostFor(first.entityId, second.entityId))
+      result.push({
+        ...plan, relationshipId: relationship.id, index: 'direct',
+        sourceId: first.entityId, targetId: second.entityId, targetKind: 'entity',
+        points: routeFor(from, to, plan),
+      })
+      return
+    }
+    const position = relationshipPositions.get(relationship.id)
+    if (!position) return
+    const diamond: Box = { ...position, ...RELATION_SIZE }
+    const counts = new Map<string, number>()
+    relationship.participants.forEach((participant) =>
+      counts.set(participant.entityId, (counts.get(participant.entityId) ?? 0) + 1))
+    const occurrences = new Map<string, number>()
+    relationship.participants.forEach((participant, index) => {
+      const from = entityBox(participant.entityId)
+      if (!from) return
+      const occurrence = occurrences.get(participant.entityId) ?? 0
+      occurrences.set(participant.entityId, occurrence + 1)
+      const count = counts.get(participant.entityId) ?? 1
+      // Recursive participants keep the paired middle-to-middle route; the
+      // pair is told apart by a fixed offset either side of the middle.
+      const recursiveOffset = count > 1
+        ? (occurrence - (count - 1) / 2) * (count === 2 ? GRID_SIZE * 2 : GRID_SIZE)
+        : undefined
+      const plan: ConnectorPlan = recursiveOffset === undefined
+        ? planConnector(from, diamond, true, sideCostFor(participant.entityId, relationship.id))
+        : (() => {
+          const sourceSide = sideFor(boxCenter(from), boxCenter(diamond))
+          return { sourceSide, targetSide: oppositeSide(sourceSide), sourceShift: 0, targetShift: 0 }
+        })()
+      result.push({
+        ...plan, relationshipId: relationship.id, index,
+        sourceId: participant.entityId, targetId: relationship.id, targetKind: 'relationship',
+        recursiveOffset,
+        points: routeFor(from, diamond, plan, recursiveOffset ?? 0),
+      })
+    })
+  })
+  return result
+}
+
+/** Offsets along each owner side where connectors attach. Mirrors the
+ * handles and recursive offsets used by the emitted connector edges. */
+function connectorSlots(
+  diagram: Diagram,
+  connectors: ParticipantConnector[],
+  entityPositions: Map<string, Point>,
+  generalizationPositions: Map<string, Point>,
+  entityWidths: Map<string, number>,
+): Map<string, Partial<Record<AttributeSide, number[]>>> {
+  const result = new Map<string, Partial<Record<AttributeSide, number[]>>>()
+  const add = (id: string, side: AttributeSide, offset: number) => {
+    const current = result.get(id) ?? {}
+    current[side] = [...(current[side] ?? []), offset]
+    result.set(id, current)
+  }
+  const middle = (side: AttributeSide, width: number, height: number) =>
+    side === 'north' || side === 'south' ? width / 2 : height / 2
+  const entityCenter = (id: string) => {
+    const position = entityPositions.get(id)
+    const width = entityWidths.get(id)
+    return position && width ? center(position, width, ENTITY_SIZE.height) : undefined
+  }
+  connectors.forEach((connector) => {
+    const offset = connector.recursiveOffset ?? 0
+    add(connector.sourceId, connector.sourceSide,
+      middle(connector.sourceSide, entityWidths.get(connector.sourceId)!, ENTITY_SIZE.height) + connector.sourceShift + offset)
+    const targetSize = connector.targetKind === 'entity'
+      ? { width: entityWidths.get(connector.targetId)!, height: ENTITY_SIZE.height }
+      : RELATION_SIZE
+    add(connector.targetId, connector.targetSide,
+      middle(connector.targetSide, targetSize.width, targetSize.height) + connector.targetShift + offset)
+  })
+  ;(diagram.generalizations ?? []).forEach((generalization) => {
+    const position = generalizationPositions.get(generalization.id)
+    const supertypeCenter = entityCenter(generalization.supertypeId)
+    if (!position || !supertypeCenter) return
+    const flowSide = sideFor(supertypeCenter, center(position, GENERALIZATION_SIZE.width, GENERALIZATION_SIZE.height))
+    add(generalization.supertypeId, flowSide, middle(flowSide, entityWidths.get(generalization.supertypeId)!, ENTITY_SIZE.height))
+    generalization.subtypeIds.forEach((subtypeId) => {
+      const width = entityWidths.get(subtypeId)
+      if (!width) return
+      const side = oppositeSide(flowSide)
+      add(subtypeId, side, middle(side, width, ENTITY_SIZE.height))
+    })
+  })
+  return result
+}
+
+function connectionSides(
+  diagram: Diagram,
+  connectors: ParticipantConnector[],
+  entityPositions: Map<string, Point>,
   generalizationPositions: Map<string, Point>,
   entityWidths: Map<string, number>,
 ): ConnectionMap {
@@ -540,30 +834,9 @@ function connectionSides(
     current[side] = (current[side] ?? 0) + 1
     result.set(id, current)
   }
-  diagram.relationships.forEach((relationship) => {
-    if (isDirectStrongWeakRelationship(diagram, relationship)) {
-      const [first, second] = relationship.participants
-      const firstPosition = entityPositions.get(first.entityId)
-      const secondPosition = entityPositions.get(second.entityId)
-      const firstWidth = entityWidths.get(first.entityId)
-      const secondWidth = entityWidths.get(second.entityId)
-      if (!firstPosition || !secondPosition || !firstWidth || !secondWidth) return
-      increment(first.entityId, sideFor(center(firstPosition, firstWidth, ENTITY_SIZE.height), center(secondPosition, secondWidth, ENTITY_SIZE.height)))
-      increment(second.entityId, sideFor(center(secondPosition, secondWidth, ENTITY_SIZE.height), center(firstPosition, firstWidth, ENTITY_SIZE.height)))
-      return
-    }
-    const relationshipPosition = relationshipPositions.get(relationship.id)
-    if (!relationshipPosition) return
-    const relationshipCenter = center(relationshipPosition, RELATION_SIZE.width, RELATION_SIZE.height)
-    relationship.participants.forEach((participant) => {
-      const entityPosition = entityPositions.get(participant.entityId)
-      const width = entityWidths.get(participant.entityId)
-      if (!entityPosition || !width) return
-      const entityCenter = center(entityPosition, width, ENTITY_SIZE.height)
-      const entitySide = sideFor(entityCenter, relationshipCenter)
-      increment(participant.entityId, entitySide)
-      increment(relationship.id, oppositeSide(entitySide))
-    })
+  connectors.forEach((connector) => {
+    increment(connector.sourceId, connector.sourceSide)
+    increment(connector.targetId, connector.targetSide)
   })
   generalizations.forEach((generalization) => {
     const generalizationPosition = generalizationPositions.get(generalization.id)
@@ -717,6 +990,23 @@ const rectsOverlap = (left: Rect, right: Rect) => intersects(left, right)
 
 /** Liang–Barsky clip; true when the segment passes through the rect's
  * interior (touching an edge does not count). */
+/** True when two segments cross or overlap along a shared line. */
+function segmentsTouch(left: Segment, right: Segment): boolean {
+  const cross = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+  const within = (a: Point, b: Point, point: Point) =>
+    Math.min(a.x, b.x) - 1e-9 <= point.x && point.x <= Math.max(a.x, b.x) + 1e-9
+    && Math.min(a.y, b.y) - 1e-9 <= point.y && point.y <= Math.max(a.y, b.y) + 1e-9
+  const d1 = cross(right.from, right.to, left.from)
+  const d2 = cross(right.from, right.to, left.to)
+  const d3 = cross(left.from, left.to, right.from)
+  const d4 = cross(left.from, left.to, right.to)
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true
+  return (d1 === 0 && within(right.from, right.to, left.from))
+    || (d2 === 0 && within(right.from, right.to, left.to))
+    || (d3 === 0 && within(left.from, left.to, right.from))
+    || (d4 === 0 && within(left.from, left.to, right.to))
+}
+
 function segmentHitsRect({ from, to }: Segment, rect: Rect): boolean {
   const inset = 0.5
   const left = rect.x + inset
@@ -785,6 +1075,10 @@ const shiftSegment = (segment: Segment, by: number): Segment => {
 
 type OwnerFootprints = { id: string; footprints: Footprint[] }
 
+/** An attribute drawn over an entity or relationship hides part of the
+ * diagram's structure, so it costs more than touching a line or a label. */
+const BOX_COLLISION_WEIGHT = 3
+
 /** Count collisions between one owner's footprints and everything else,
  * and report which other owners those collisions involve. */
 function ownerCollisions(
@@ -799,7 +1093,7 @@ function ownerCollisions(
   const stems = footprints.flatMap((footprint) => footprint.segments.map((segment) => shiftSegment(segment, 1)))
   footprints.forEach((footprint, index) => {
     footprint.labels.forEach((label) => {
-      scene.shapes.forEach((shape) => { if (shapeHitsRect(shape, label)) count += 1 })
+      scene.shapes.forEach((shape) => { if (shapeHitsRect(shape, label)) count += BOX_COLLISION_WEIGHT })
       scene.connectors.forEach((segment) => { if (segmentHitsRect(segment, label)) count += 1 })
       others.forEach((other) => other.footprints.forEach((footprintOfOther) => {
         footprintOfOther.labels.forEach((rect) => { if (rectsOverlap(label, rect)) blame(other.id) })
@@ -816,7 +1110,8 @@ function ownerCollisions(
     })
   })
   stems.forEach((stem) => {
-    scene.shapes.forEach((shape) => { if (shape.id !== ownerId && shapeHitsSegment(shape, stem)) count += 1 })
+    scene.shapes.forEach((shape) => { if (shape.id !== ownerId && shapeHitsSegment(shape, stem)) count += BOX_COLLISION_WEIGHT })
+    scene.connectors.forEach((segment) => { if (segmentsTouch(stem, segment)) count += 1 })
     others.forEach((other) => other.footprints.forEach((footprintOfOther) => footprintOfOther.labels.forEach((rect) => {
       if (segmentHitsRect(stem, rect)) blame(other.id)
     })))
@@ -944,6 +1239,7 @@ const arrangementCache = new WeakMap<Diagram, Map<string, AttributeArrangement>>
  * Routes mirror the participant/hierarchy edges emitted by renderDiagram. */
 function collisionScene(
   diagram: Diagram,
+  participantConnectors: ParticipantConnector[],
   entityPositions: Map<string, Point>,
   relationshipPositions: Map<string, Point>,
   generalizationPositions: Map<string, Point>,
@@ -979,20 +1275,12 @@ function collisionScene(
     if (rect) shapes.push({ id: entity.id, rect })
   })
   diagram.relationships.forEach((relationship) => {
-    if (isDirectStrongWeakRelationship(diagram, relationship)) {
-      const [first, second] = relationship.participants.map((participant) => entityBox(participant.entityId))
-      if (first && second) route(first, second)
-      return
-    }
+    if (isDirectStrongWeakRelationship(diagram, relationship)) return
     const position = relationshipPositions.get(relationship.id)
-    if (!position) return
-    const rect = boxOf(position, RELATION_SIZE)
-    shapes.push({ id: relationship.id, rect, diamond: true })
-    relationship.participants.forEach((participant) => {
-      const entity = entityBox(participant.entityId)
-      if (entity) route(entity, rect)
-    })
+    if (position) shapes.push({ id: relationship.id, rect: boxOf(position, RELATION_SIZE), diamond: true })
   })
+  participantConnectors.forEach(({ points }) =>
+    points.slice(1).forEach((point, index) => connectors.push({ from: points[index], to: point })))
   ;(diagram.generalizations ?? []).forEach((generalization) => {
     const position = generalizationPositions.get(generalization.id)
     const supertype = entityBox(generalization.supertypeId)
@@ -1109,10 +1397,14 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
     })),
   ]
 
+  const participantConnectors = planParticipantConnectors(diagram, entityPositions, relationshipPositions, entityWidths)
+  const slotsByOwner = connectorSlots(diagram, participantConnectors, entityPositions, generalizationPositions, entityWidths)
+  owners.forEach((owner) => { owner.connectorSlots = slotsByOwner.get(owner.id) })
+
   const connectionOccupied = connectionSides(
     diagram,
+    participantConnectors,
     entityPositions,
-    relationshipPositions,
     generalizationPositions,
     entityWidths,
   )
@@ -1138,7 +1430,7 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
       sides: allocateAttributeSides(owner.attributes, assignments, occupied(owner.id)),
       connectorSides: connectionOccupied.get(owner.id) ?? {},
     })),
-    collisionScene(diagram, entityPositions, relationshipPositions, generalizationPositions, entityWidths),
+    collisionScene(diagram, participantConnectors, entityPositions, relationshipPositions, generalizationPositions, entityWidths),
     font,
   )
   arrangementCache.set(diagram, arrangements)
@@ -1147,6 +1439,7 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
     const owner: OwnerGeometry = {
       kind: 'entity', id: entity.id, position: entityPositions.get(entity.id)!,
       width: entityWidths.get(entity.id)!, height: ENTITY_SIZE.height, attributes: entity.attributes,
+      connectorSlots: slotsByOwner.get(entity.id),
     }
     const projected = ownerAttributeGeometries(owner, sides, stacking)
     const node = nodes.find((candidate) => candidate.id === nodeId('entity', entity.id))
@@ -1159,6 +1452,7 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
     const owner: OwnerGeometry = {
       kind: 'relationship', id: relationship.id, position: relationshipPositions.get(relationship.id)!,
       ...RELATION_SIZE, attributes: relationship.attributes,
+      connectorSlots: slotsByOwner.get(relationship.id),
     }
     const projected = ownerAttributeGeometries(owner, sides, stacking)
     const node = nodes.find((candidate) => candidate.id === nodeId('relationship', relationship.id))
@@ -1166,74 +1460,43 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
     ownerAttributes(owner, selectedId, projected, nodes, edges)
   })
 
-  const byId = new Map(diagram.entities.map((entity) => [entity.id, entity]))
-  diagram.relationships.forEach((relationship) => {
-    if (isDirectStrongWeakRelationship(diagram, relationship)) {
-      const [sourceParticipant, targetParticipant] = relationship.participants
-      const sourcePosition = entityPositions.get(sourceParticipant.entityId)
-      const targetPosition = entityPositions.get(targetParticipant.entityId)
-      const sourceWidth = entityWidths.get(sourceParticipant.entityId)
-      const targetWidth = entityWidths.get(targetParticipant.entityId)
-      if (!sourcePosition || !targetPosition || !sourceWidth || !targetWidth) return
-      const sourceSide = sideFor(
-        center(sourcePosition, sourceWidth, ENTITY_SIZE.height),
-        center(targetPosition, targetWidth, ENTITY_SIZE.height),
-      )
-      const targetSide = sideFor(
-        center(targetPosition, targetWidth, ENTITY_SIZE.height),
-        center(sourcePosition, sourceWidth, ENTITY_SIZE.height),
-      )
+  const relationshipsById = new Map(diagram.relationships.map((relationship) => [relationship.id, relationship]))
+  participantConnectors.forEach((connector) => {
+    const relationship = relationshipsById.get(connector.relationshipId)!
+    const shared = {
+      connectorKind: 'participant' as const,
+      relationshipId: relationship.id,
+      cardinalityPending: Boolean(view.pendingCardinalities?.[relationship.id]),
+      selected: selectedFor(selectedId, relationship.id),
+      sourceShift: connector.sourceShift || undefined,
+      targetShift: connector.targetShift || undefined,
+    }
+    if (connector.index === 'direct') {
       edges.push({
         id: `direct-relationship-edge:${relationship.id}`,
         type: 'connector',
-        source: nodeId('entity', sourceParticipant.entityId),
-        target: nodeId('entity', targetParticipant.entityId),
-        sourceHandle: staticHandleId('source', sourceSide),
-        targetHandle: staticHandleId('target', targetSide),
+        source: nodeId('entity', connector.sourceId),
+        target: nodeId('entity', connector.targetId),
+        sourceHandle: staticHandleId('source', connector.sourceSide),
+        targetHandle: staticHandleId('target', connector.targetSide),
         selectable: false,
         data: {
-          connectorKind: 'participant',
-          relationshipId: relationship.id,
+          ...shared,
           cardinality: displayCardinality(relationship.participants, 0, cardinalityPlacement),
           targetCardinality: displayCardinality(relationship.participants, 1, cardinalityPlacement),
-          cardinalityPending: Boolean(view.pendingCardinalities?.[relationship.id]),
-          selected: selectedFor(selectedId, relationship.id),
         },
       })
       return
     }
-    const participantCounts = new Map<string, number>()
-    relationship.participants.forEach((participant) => {
-      participantCounts.set(participant.entityId, (participantCounts.get(participant.entityId) ?? 0) + 1)
-    })
-    const participantOccurrences = new Map<string, number>()
-    relationship.participants.forEach((participant, index) => {
-      if (!byId.has(participant.entityId)) return
-      const entityPosition = entityPositions.get(participant.entityId)!
-      const relationshipPosition = relationshipPositions.get(relationship.id)!
-      const side = sideFor(
-        center(entityPosition, entityWidths.get(participant.entityId)!, ENTITY_SIZE.height),
-        center(relationshipPosition, RELATION_SIZE.width, RELATION_SIZE.height),
-      )
-      const occurrence = participantOccurrences.get(participant.entityId) ?? 0
-      participantOccurrences.set(participant.entityId, occurrence + 1)
-      const count = participantCounts.get(participant.entityId) ?? 1
-      const recursiveOffset = count > 1
-        ? (occurrence - (count - 1) / 2) * (count === 2 ? GRID_SIZE * 2 : GRID_SIZE)
-        : undefined
-      edges.push({
-        id: `participant-edge:${relationship.id}:${participant.entityId}:${index}`,
-        type: 'connector', source: nodeId('entity', participant.entityId), target: nodeId('relationship', relationship.id),
-        sourceHandle: staticHandleId('source', side), targetHandle: staticHandleId('target', oppositeSide(side)),
-        data: {
-          connectorKind: 'participant',
-          relationshipId: relationship.id,
-          cardinality: displayCardinality(relationship.participants, index, cardinalityPlacement),
-          cardinalityPending: Boolean(view.pendingCardinalities?.[relationship.id]),
-          recursiveOffset,
-          selected: selectedFor(selectedId, relationship.id),
-        },
-      })
+    edges.push({
+      id: `participant-edge:${relationship.id}:${connector.sourceId}:${connector.index}`,
+      type: 'connector', source: nodeId('entity', connector.sourceId), target: nodeId('relationship', relationship.id),
+      sourceHandle: staticHandleId('source', connector.sourceSide), targetHandle: staticHandleId('target', connector.targetSide),
+      data: {
+        ...shared,
+        cardinality: displayCardinality(relationship.participants, connector.index, cardinalityPlacement),
+        recursiveOffset: connector.recursiveOffset,
+      },
     })
   })
 
