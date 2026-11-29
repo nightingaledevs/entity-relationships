@@ -179,6 +179,15 @@
 .chen-attribute-node--west.is-multivalued:not(.is-compound) .chen-node__label { right: 54px; }
 .chen-attribute-node--north.is-multivalued:not(.is-compound) .chen-node__label { bottom: 52px; }
 .chen-attribute-node--south.is-multivalued:not(.is-compound) .chen-node__label { top: 52px; }
+/* Sideways north/south labels: the stem stays vertical, so the fork keeps
+ * pointing away from the owner and the label sits beside its prongs. */
+.chen-attribute-node.is-sideways.is-stem-north .chen-multivalue-fork { top: -12px; transform: rotate(-90deg); transform-origin: 6px 24px; }
+.chen-attribute-node.is-sideways.is-stem-south .chen-multivalue-fork { top: -12px; transform: rotate(90deg); transform-origin: 6px 24px; }
+.chen-attribute-node--west.is-sideways .chen-multivalue-fork { left: auto; right: -36px; }
+.chen-attribute-node--west.is-sideways.is-multivalued:not(.is-compound) .chen-node__label { right: 32px; }
+.chen-attribute-node--east.is-sideways.is-multivalued:not(.is-compound) .chen-node__label { left: 32px; }
+.chen-attribute-node.is-sideways.is-stem-north.is-multivalued:not(.is-compound) .chen-node__label { top: -21px; }
+.chen-attribute-node.is-sideways.is-stem-south.is-multivalued:not(.is-compound) .chen-node__label { top: 27px; }
 /* Keyness is intentionally carried by the terminal marker only. */
 .chen-node__label.is-key { text-decoration: none; }
 

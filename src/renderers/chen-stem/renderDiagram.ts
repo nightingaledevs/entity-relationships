@@ -269,13 +269,42 @@ export function ownerBoundaryPoint(owner: OwnerGeometry, side: AttributeSide, sl
   }
 }
 
+/** Which way an attribute label runs from its terminal. On north/south
+ * sides `start` runs left and `end` runs right; `center` keeps the label
+ * centered beyond the terminal. East/west labels always run outward. */
+export type AttributeLabelDirection = 'start' | 'center' | 'end'
+
 export type AttributeGeometry = {
   position: Point
   side: AttributeSide
+  /** Lane whose label/terminal styling the node uses. Differs from `side`
+   * for north/south labels that run sideways beside their terminal. */
+  labelSide: AttributeSide
   slot: number
   step: number
   terminal: Point
   attachment: Point
+}
+
+/** Rows of the stepped north/south stack an attribute occupies above its
+ * own terminal: a fork and its label need two, a compound fan needs five. */
+export const attributeRowCost = (attribute: Attribute) =>
+  attribute.components?.length ? 5 : attribute.multivalued ? 2 : 1
+
+/** Stack north/south attributes as a pyramid: outer attributes sit closest
+ * to the owner and every step inward rises above the rows beside it. Labels
+ * run outward, beside their own terminal, so a long name only passes over
+ * stems that end below it and never across a neighbour's connector. */
+export function steppedAttributeLayout(costs: number[]): Array<{ step: number; label: AttributeLabelDirection }> {
+  const middle = (costs.length - 1) / 2
+  const sum = (values: number[]) => values.reduce((total, value) => total + value, 0)
+  return costs.map((_, index) => {
+    const before = sum(costs.slice(0, index))
+    const after = sum(costs.slice(index + 1))
+    if (index < middle) return { step: before, label: 'start' }
+    if (index > middle) return { step: after, label: 'end' }
+    return { step: Math.max(before, after), label: 'center' }
+  })
 }
 
 /** Pure geometry for a renderer-managed attribute. The terminal and visible
@@ -285,19 +314,30 @@ export function attributeGeometry(
   side: AttributeSide,
   sideIndex: number,
   sideCount = Math.max(1, sideIndex + 1),
+  layout: { step: number; label: AttributeLabelDirection } = { step: sideIndex, label: 'center' },
 ): AttributeGeometry {
   const ownerSize = side === 'north' || side === 'south' ? owner.width : owner.height
   const slot = distributedSlots(ownerSize, sideCount)[sideIndex]
-  const step = sideIndex
+  const step = layout.step
   const attachment = ownerBoundaryPoint(owner, side, slot)
   let terminal: Point
   let position: Point
-  if (side === 'north') {
-    terminal = { x: attachment.x, y: attachment.y - ATTRIBUTE_GAP - step * GRID_SIZE }
-    position = { x: terminal.x - ATTRIBUTE_SIZE.width / 2, y: terminal.y - ATTRIBUTE_SIZE.height + TERMINAL_SIZE / 2 }
-  } else if (side === 'south') {
-    terminal = { x: attachment.x, y: attachment.y + ATTRIBUTE_GAP + step * GRID_SIZE }
-    position = { x: terminal.x - ATTRIBUTE_SIZE.width / 2, y: terminal.y - TERMINAL_SIZE / 2 }
+  let labelSide: AttributeSide = side
+  if (side === 'north' || side === 'south') {
+    terminal = side === 'north'
+      ? { x: attachment.x, y: attachment.y - ATTRIBUTE_GAP - step * GRID_SIZE }
+      : { x: attachment.x, y: attachment.y + ATTRIBUTE_GAP + step * GRID_SIZE }
+    if (layout.label === 'start') {
+      labelSide = 'west'
+      position = { x: terminal.x - ATTRIBUTE_SIZE.width + TERMINAL_SIZE / 2, y: terminal.y - ATTRIBUTE_SIZE.height / 2 }
+    } else if (layout.label === 'end') {
+      labelSide = 'east'
+      position = { x: terminal.x - TERMINAL_SIZE / 2, y: terminal.y - ATTRIBUTE_SIZE.height / 2 }
+    } else if (side === 'north') {
+      position = { x: terminal.x - ATTRIBUTE_SIZE.width / 2, y: terminal.y - ATTRIBUTE_SIZE.height + TERMINAL_SIZE / 2 }
+    } else {
+      position = { x: terminal.x - ATTRIBUTE_SIZE.width / 2, y: terminal.y - TERMINAL_SIZE / 2 }
+    }
   } else if (side === 'east') {
     terminal = { x: attachment.x + ATTRIBUTE_GAP, y: attachment.y }
     position = { x: terminal.x - TERMINAL_SIZE / 2, y: terminal.y - ATTRIBUTE_SIZE.height / 2 }
@@ -305,7 +345,7 @@ export function attributeGeometry(
     terminal = { x: attachment.x - ATTRIBUTE_GAP, y: attachment.y }
     position = { x: terminal.x - ATTRIBUTE_SIZE.width + TERMINAL_SIZE / 2, y: terminal.y - ATTRIBUTE_SIZE.height / 2 }
   }
-  return { position, side, slot, step, terminal, attachment }
+  return { position, side, labelSide, slot, step, terminal, attachment }
 }
 
 const handleId = (side: AttributeSide, attributeId: string) => `source-${side}-${attributeId}`
@@ -314,12 +354,20 @@ export function ownerAttributeGeometries(
   owner: OwnerGeometry,
   assignments: Record<string, AttributeSide>,
 ): ProjectedAttribute[] {
-  const counts: Record<AttributeSide, number> = { north: 0, east: 0, south: 0, west: 0 }
-  owner.attributes.forEach((attribute) => { counts[assignments[attribute.id]] += 1 })
+  const bySide: Record<AttributeSide, Attribute[]> = { north: [], east: [], south: [], west: [] }
+  owner.attributes.forEach((attribute) => { bySide[assignments[attribute.id]].push(attribute) })
+  const layouts = {
+    north: steppedAttributeLayout(bySide.north.map(attributeRowCost)),
+    south: steppedAttributeLayout(bySide.south.map(attributeRowCost)),
+  }
   const indices: Record<AttributeSide, number> = { north: 0, east: 0, south: 0, west: 0 }
   return owner.attributes.map((attribute) => {
     const side = assignments[attribute.id]
-    const geometry = attributeGeometry(owner, side, indices[side]++, counts[side])
+    const index = indices[side]++
+    const stepped = side === 'north' || side === 'south' ? layouts[side][index] : undefined
+    // Compound fans stay centred on their parent; only their row changes.
+    const layout = stepped && attribute.components?.length ? { ...stepped, label: 'center' as const } : stepped
+    const geometry = attributeGeometry(owner, side, index, bySide[side].length, layout)
     if (!attribute.components?.length) return { attribute, geometry }
     const extension = COMPOUND_LEAD - ATTRIBUTE_GAP
     const delta = side === 'east' ? { x: extension, y: 0 }
@@ -377,6 +425,7 @@ function ownerAttributes(
         ownerType: owner.kind,
         side,
         lane: side,
+        labelSide: geometry.labelSide,
         step: geometry.step,
         terminal: geometry.terminal,
         attachment: geometry.attachment,
