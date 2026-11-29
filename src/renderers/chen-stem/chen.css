@@ -122,15 +122,19 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* Connectors are drawn beneath nodes; a canvas-coloured backing keeps any
+   * line that still passes under a name from cutting through its letters. */
+  background: var(--canvas, #fbfaf6);
+  box-shadow: 0 0 0 2px var(--canvas, #fbfaf6);
 }
 .chen-attribute-node--east .chen-attribute-node__terminal { left: 0; top: 6px; }
 .chen-attribute-node--east .chen-node__label { left: 20px; top: 3px; max-width: 172px; }
 .chen-attribute-node--west .chen-attribute-node__terminal { right: 0; top: 6px; }
 .chen-attribute-node--west .chen-node__label { right: 20px; top: 3px; max-width: 172px; text-align: right; }
 .chen-attribute-node--north .chen-attribute-node__terminal { left: calc(50% - 6px); bottom: 0; }
-.chen-attribute-node--north .chen-node__label { left: 0; bottom: 18px; width: 100%; text-align: center; }
+.chen-attribute-node--north .chen-node__label { left: 50%; bottom: 18px; width: max-content; max-width: 100%; text-align: center; transform: translateX(-50%); }
 .chen-attribute-node--south .chen-attribute-node__terminal { left: calc(50% - 6px); top: 0; }
-.chen-attribute-node--south .chen-node__label { left: 0; top: 18px; width: 100%; text-align: center; }
+.chen-attribute-node--south .chen-node__label { left: 50%; top: 18px; width: max-content; max-width: 100%; text-align: center; transform: translateX(-50%); }
 .chen-attribute-node.is-compound .chen-node__label,
 .chen-attribute-node.is-compound-component .chen-node__label {
   z-index: 2;

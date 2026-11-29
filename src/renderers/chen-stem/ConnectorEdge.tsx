@@ -17,6 +17,9 @@ export type ConnectorData = {
   selected?: boolean
   cardinalityPending?: boolean
   recursiveOffset?: number
+  /** Distance each end sits from the middle of its side, along that side. */
+  sourceShift?: number
+  targetShift?: number
   onCardinalityDoubleClick?: () => void
 }
 
@@ -69,6 +72,14 @@ export function orthogonalRoute(
 export function routePath(points: RoutePoint[]): string {
   const clean = withoutDuplicatePoints(points)
   return clean.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`).join(' ')
+}
+
+/** Move a handle point along the side it sits on. */
+export function shiftAlongSide(point: Point, position: Position | undefined, shift = 0): Point {
+  if (!shift) return point
+  return position === Position.Left || position === Position.Right
+    ? { x: point.x, y: point.y + shift }
+    : { x: point.x + shift, y: point.y }
 }
 
 /** Offset a recursive participant at both ends of its connector. Source
@@ -150,8 +161,10 @@ export function ConnectorEdge({
   sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, selected, id,
 }: EdgeProps<ConnectorEdgeType>) {
   const recursiveOffset = data?.recursiveOffset ?? 0
-  const source = offsetConnectionPoint({ x: sourceX, y: sourceY }, sourcePosition, recursiveOffset, 'source')
-  const target = offsetConnectionPoint({ x: targetX, y: targetY }, targetPosition, recursiveOffset, 'target')
+  const source = offsetConnectionPoint(
+    shiftAlongSide({ x: sourceX, y: sourceY }, sourcePosition, data?.sourceShift), sourcePosition, recursiveOffset, 'source')
+  const target = offsetConnectionPoint(
+    shiftAlongSide({ x: targetX, y: targetY }, targetPosition, data?.targetShift), targetPosition, recursiveOffset, 'target')
   const points = data?.straight ? [source, target] : orthogonalRoute(source, target, sourcePosition, targetPosition)
   const cardinality = data?.connectorKind === 'participant' && data.cardinality
     ? data.cardinalityPending ? '(?)' : cardinalityLabel(data.cardinality)
