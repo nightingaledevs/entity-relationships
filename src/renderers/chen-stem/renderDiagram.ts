@@ -3,7 +3,8 @@ import type { Attribute, Cardinality, Diagram, Point, Relationship } from '../..
 import { generalizationLabel } from '../../domain/types'
 import { GRID_SIZE } from '../../domain/layout'
 import type { AttributeSide, DiagramNodeData, RenderedDiagram } from '../types'
-import { staticHandleId } from './handles'
+import { positionForSide, staticHandleId } from './handles'
+import { orthogonalRoute } from './ConnectorEdge'
 
 /** Fixed dimensions and spacing follow the shared 24px rhythm. */
 export const ENTITY_SIZE = { width: GRID_SIZE * 8, height: GRID_SIZE * 4 }
@@ -72,19 +73,16 @@ export const snapPoint = (point: Point, grid = GRID_SIZE): Point => ({
   y: Math.round(point.y / grid) * grid,
 })
 
-const roundUpToGrid = (value: number) => Math.ceil(value / GRID_SIZE) * GRID_SIZE
+const roundUpToEvenGrid = (value: number) => Math.ceil(value / (GRID_SIZE * 2)) * GRID_SIZE * 2
 
 /** Estimate text width without DOM measurement. This avoids React Flow
  * measurement/reprojection loops while still giving long entity names room. */
 export function entityWidth(label: string, font: 'serif' | 'sans' = 'serif'): number {
-  const textWidth = Array.from(label.trim() || 'Sin nombre').reduce((sum, character) => {
-    if (/\s/.test(character)) return sum + 5
-    if (/[MW@#%&]/.test(character)) return sum + (font === 'serif' ? 13 : 12)
-    if (/[ilI1|.,'`]/.test(character)) return sum + (font === 'serif' ? 5.5 : 5)
-    if (/[A-ZÁÉÍÓÚÜÑ]/.test(character)) return sum + (font === 'serif' ? 9.5 : 9)
-    return sum + (font === 'serif' ? 8.5 : 8)
-  }, 0)
-  const padded = roundUpToGrid(textWidth + GRID_SIZE * 2)
+  const textWidth = labelTextWidth(label, font)
+  // Widths are whole pairs of grid cells so the centre, where participant
+  // connectors leave the entity, always lies on the grid. Otherwise a
+  // connector to an on-grid diamond needs a half-cell jog.
+  const padded = roundUpToEvenGrid(textWidth + GRID_SIZE * 2)
   return Math.max(ENTITY_SIZE.width, Math.min(MAX_ENTITY_WIDTH, padded))
 }
 
@@ -291,16 +289,35 @@ export type AttributeGeometry = {
 export const attributeRowCost = (attribute: Attribute) =>
   attribute.components?.length ? 5 : attribute.multivalued ? 2 : 1
 
+/** How a north/south side stacks its attributes: a pyramid whose labels run
+ * outward from the middle, or a staircase whose labels all run toward the
+ * start (left) or end (right). Collision avoidance may pick a staircase. */
+export type AttributeStacking = 'pyramid' | 'start' | 'end'
+
+export type AttributeArrangement = {
+  sides: Record<string, AttributeSide>
+  stacking: { north: AttributeStacking; south: AttributeStacking }
+}
+
+const PYRAMIDS: AttributeArrangement['stacking'] = { north: 'pyramid', south: 'pyramid' }
+
 /** Stack north/south attributes as a pyramid: outer attributes sit closest
  * to the owner and every step inward rises above the rows beside it. Labels
  * run outward, beside their own terminal, so a long name only passes over
  * stems that end below it and never across a neighbour's connector. */
-export function steppedAttributeLayout(costs: number[]): Array<{ step: number; label: AttributeLabelDirection }> {
+export function steppedAttributeLayout(
+  costs: number[],
+  stacking: AttributeStacking = 'pyramid',
+): Array<{ step: number; label: AttributeLabelDirection }> {
   const middle = (costs.length - 1) / 2
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0)
   return costs.map((_, index) => {
     const before = sum(costs.slice(0, index))
     const after = sum(costs.slice(index + 1))
+    // Staircases: every label runs the same way, so each step must rise
+    // above all the stems its label passes over.
+    if (stacking === 'start') return { step: before, label: 'start' }
+    if (stacking === 'end') return { step: after, label: 'end' }
     if (index < middle) return { step: before, label: 'start' }
     if (index > middle) return { step: after, label: 'end' }
     return { step: Math.max(before, after), label: 'center' }
@@ -353,12 +370,13 @@ const handleId = (side: AttributeSide, attributeId: string) => `source-${side}-$
 export function ownerAttributeGeometries(
   owner: OwnerGeometry,
   assignments: Record<string, AttributeSide>,
+  stacking: AttributeArrangement['stacking'] = PYRAMIDS,
 ): ProjectedAttribute[] {
   const bySide: Record<AttributeSide, Attribute[]> = { north: [], east: [], south: [], west: [] }
   owner.attributes.forEach((attribute) => { bySide[assignments[attribute.id]].push(attribute) })
   const layouts = {
-    north: steppedAttributeLayout(bySide.north.map(attributeRowCost)),
-    south: steppedAttributeLayout(bySide.south.map(attributeRowCost)),
+    north: steppedAttributeLayout(bySide.north.map(attributeRowCost), stacking.north),
+    south: steppedAttributeLayout(bySide.south.map(attributeRowCost), stacking.south),
   }
   const indices: Record<AttributeSide, number> = { north: 0, east: 0, south: 0, west: 0 }
   return owner.attributes.map((attribute) => {
@@ -444,17 +462,9 @@ function ownerAttributes(
     })
 
     const components = attribute.components ?? []
-    const middle = (components.length - 1) / 2
+    const terminals = componentTerminals(side, geometry.terminal, components.length)
     components.forEach((component, componentIndex) => {
-      const spread = (componentIndex - middle) * COMPOUND_COMPONENT_GAP
-      const distance = COMPOUND_COMPONENT_DEPTH
-      const terminal = side === 'east'
-        ? { x: geometry.terminal.x + distance, y: geometry.terminal.y + spread }
-        : side === 'west'
-          ? { x: geometry.terminal.x - distance, y: geometry.terminal.y + spread }
-          : side === 'north'
-            ? { x: geometry.terminal.x + spread, y: geometry.terminal.y - distance }
-            : { x: geometry.terminal.x + spread, y: geometry.terminal.y + distance }
+      const terminal = terminals[componentIndex]
       const position = side === 'east'
         ? { x: terminal.x - TERMINAL_SIZE / 2, y: terminal.y - ATTRIBUTE_SIZE.height / 2 }
         : side === 'west'
@@ -597,6 +607,407 @@ function blockedSidesByNearbyOwners(owners: OwnerGeometry[]): ConnectionMap {
   return result
 }
 
+// ---------------------------------------------------------------------------
+// Attribute collision avoidance
+//
+// Side allocation above only knows which sides carry connectors and whether
+// a single attribute box would land on a neighbouring owner. It cannot see
+// the labels of neighbouring owners, nor connectors that pass near an owner
+// without touching it. The pass below estimates every attribute's visible
+// footprint (label, stem, fork, compound fan) and moves individual
+// attributes to another side when that removes collisions. It is still a
+// pure projection: nothing here is persisted.
+
+type Segment = { from: Point; to: Point }
+type Footprint = { labels: Rect[]; segments: Segment[] }
+
+/** Estimated label width at the 15px diagram font. Shared with entity
+ * sizing so both stay consistent. */
+export function labelTextWidth(label: string, font: 'serif' | 'sans' = 'serif'): number {
+  return Array.from(label.trim() || 'Sin nombre').reduce((sum, character) => {
+    if (/\s/.test(character)) return sum + 5
+    if (/[MW@#%&]/.test(character)) return sum + (font === 'serif' ? 13 : 12)
+    if (/[ilI1|.,'`]/.test(character)) return sum + (font === 'serif' ? 5.5 : 5)
+    if (/[A-ZÁÉÍÓÚÜÑ]/.test(character)) return sum + (font === 'serif' ? 9.5 : 9)
+    return sum + (font === 'serif' ? 8.5 : 8)
+  }, 0)
+}
+
+const LABEL_HEIGHT = 18
+const SIDE_LABEL_MAX = ATTRIBUTE_SIZE.width - 20
+
+const rectAround = (cx: number, cy: number, width: number, height: number): Rect =>
+  ({ x: cx - width / 2, y: cy - height / 2, width, height })
+
+/** Label box of a plain or multivalued attribute, relative to its terminal.
+ * Mirrors the offsets in chen.css. */
+function plainLabelRect(
+  terminal: Point,
+  side: AttributeSide,
+  labelSide: AttributeSide,
+  multivalued: boolean,
+  textWidth: number,
+): Rect {
+  const sideways = side !== labelSide
+  if (labelSide === 'east' || labelSide === 'west') {
+    const width = Math.min(SIDE_LABEL_MAX, textWidth)
+    const inset = multivalued ? (sideways ? 26 : 48) : 14
+    const cy = sideways && multivalued ? terminal.y + (side === 'north' ? -24 : 24) : terminal.y
+    const left = labelSide === 'east' ? terminal.x + inset : terminal.x - inset - width
+    return { x: left, y: cy - LABEL_HEIGHT / 2, width, height: LABEL_HEIGHT }
+  }
+  const width = Math.min(ATTRIBUTE_SIZE.width, textWidth)
+  const distance = multivalued ? 55 : 21
+  const cy = side === 'north' ? terminal.y - distance : terminal.y + distance
+  return rectAround(terminal.x, cy, width, LABEL_HEIGHT)
+}
+
+const outward = (side: AttributeSide): Point =>
+  side === 'north' ? { x: 0, y: -1 } : side === 'south' ? { x: 0, y: 1 } : side === 'east' ? { x: 1, y: 0 } : { x: -1, y: 0 }
+
+/** Component terminals of a compound attribute fan. */
+export function componentTerminals(side: AttributeSide, parent: Point, count: number): Point[] {
+  const middle = (count - 1) / 2
+  return Array.from({ length: count }, (_, index) => {
+    const spread = (index - middle) * COMPOUND_COMPONENT_GAP
+    const distance = COMPOUND_COMPONENT_DEPTH
+    return side === 'east'
+      ? { x: parent.x + distance, y: parent.y + spread }
+      : side === 'west'
+        ? { x: parent.x - distance, y: parent.y + spread }
+        : side === 'north'
+          ? { x: parent.x + spread, y: parent.y - distance }
+          : { x: parent.x + spread, y: parent.y + distance }
+  })
+}
+
+function attributeFootprint(
+  { attribute, geometry }: ProjectedAttribute,
+  font: 'serif' | 'sans',
+): Footprint {
+  const { side, labelSide, terminal, attachment } = geometry
+  const labels: Rect[] = []
+  const segments: Segment[] = [{ from: attachment, to: terminal }]
+  const components = attribute.components ?? []
+  const textWidth = labelTextWidth(attribute.name, font)
+  if (components.length) {
+    labels.push(rectAround(terminal.x, terminal.y, Math.min(256, textWidth) + 8, LABEL_HEIGHT + 2))
+    componentTerminals(side, terminal, components.length).forEach((point, index) => {
+      segments.push({ from: terminal, to: point })
+      const width = labelTextWidth(components[index].name, font)
+      labels.push(plainLabelRect(point, side, side, false, Math.min(256, width) + 8))
+    })
+    return { labels, segments }
+  }
+  labels.push(plainLabelRect(terminal, side, labelSide, Boolean(attribute.multivalued), textWidth))
+  if (attribute.multivalued) {
+    const direction = outward(side)
+    const tip = { x: terminal.x + direction.x * 38, y: terminal.y + direction.y * 38 }
+    const across = { x: direction.y * 15, y: direction.x * 15 }
+    segments.push(
+      { from: terminal, to: { x: tip.x + across.x, y: tip.y + across.y } },
+      { from: terminal, to: tip },
+      { from: terminal, to: { x: tip.x - across.x, y: tip.y - across.y } },
+    )
+  }
+  return { labels, segments }
+}
+
+const rectsOverlap = (left: Rect, right: Rect) => intersects(left, right)
+
+/** Liang–Barsky clip; true when the segment passes through the rect's
+ * interior (touching an edge does not count). */
+function segmentHitsRect({ from, to }: Segment, rect: Rect): boolean {
+  const inset = 0.5
+  const left = rect.x + inset
+  const right = rect.x + rect.width - inset
+  const top = rect.y + inset
+  const bottom = rect.y + rect.height - inset
+  if (right <= left || bottom <= top) return false
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  let t0 = 0
+  let t1 = 1
+  const checks: Array<[number, number]> = [
+    [-dx, from.x - left], [dx, right - from.x], [-dy, from.y - top], [dy, bottom - from.y],
+  ]
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return false
+    } else {
+      const t = q / p
+      if (p < 0) t0 = Math.max(t0, t)
+      else t1 = Math.min(t1, t)
+      if (t0 > t1) return false
+    }
+  }
+  return true
+}
+
+type SceneShape = { id: string; rect: Rect; diamond?: boolean }
+
+const diamondEdges = ({ x, y, width, height }: Rect): Segment[] => {
+  const top = { x: x + width / 2, y }
+  const right = { x: x + width, y: y + height / 2 }
+  const bottom = { x: x + width / 2, y: y + height }
+  const left = { x, y: y + height / 2 }
+  return [{ from: top, to: right }, { from: right, to: bottom }, { from: bottom, to: left }, { from: left, to: top }]
+}
+
+/** A diamond's inscribed square: everything inside it is inside the shape. */
+const diamondCore = ({ x, y, width, height }: Rect): Rect =>
+  ({ x: x + width / 4, y: y + height / 4, width: width / 2, height: height / 2 })
+
+const shapeHitsRect = (shape: SceneShape, rect: Rect) => shape.diamond
+  ? rectsOverlap(diamondCore(shape.rect), rect) || diamondEdges(shape.rect).some((edge) => segmentHitsRect(edge, rect))
+  : rectsOverlap(shape.rect, rect)
+
+const shapeHitsSegment = (shape: SceneShape, segment: Segment) =>
+  segmentHitsRect(segment, shape.diamond ? diamondCore(shape.rect) : shape.rect)
+
+export type CollisionScene = {
+  /** Entity, relationship and hierarchy boxes. */
+  shapes: SceneShape[]
+  /** Connectors between entities, relationships and hierarchies. */
+  connectors: Segment[]
+}
+
+const shiftSegment = (segment: Segment, by: number): Segment => {
+  // Ignore the first/last pixel so a stem never "hits" the owner it
+  // starts from merely by touching its boundary.
+  const dx = segment.to.x - segment.from.x
+  const dy = segment.to.y - segment.from.y
+  const length = Math.hypot(dx, dy) || 1
+  const ux = (dx / length) * by
+  const uy = (dy / length) * by
+  return { from: { x: segment.from.x + ux, y: segment.from.y + uy }, to: { x: segment.to.x - ux, y: segment.to.y - uy } }
+}
+
+type OwnerFootprints = { id: string; footprints: Footprint[] }
+
+/** Count collisions between one owner's footprints and everything else,
+ * and report which other owners those collisions involve. */
+function ownerCollisions(
+  ownerId: string,
+  footprints: Footprint[],
+  scene: CollisionScene,
+  others: OwnerFootprints[],
+): { count: number; partners: Set<string> } {
+  let count = 0
+  const partners = new Set<string>()
+  const blame = (id: string) => { count += 1; partners.add(id) }
+  const stems = footprints.flatMap((footprint) => footprint.segments.map((segment) => shiftSegment(segment, 1)))
+  footprints.forEach((footprint, index) => {
+    footprint.labels.forEach((label) => {
+      scene.shapes.forEach((shape) => { if (shapeHitsRect(shape, label)) count += 1 })
+      scene.connectors.forEach((segment) => { if (segmentHitsRect(segment, label)) count += 1 })
+      others.forEach((other) => other.footprints.forEach((footprintOfOther) => {
+        footprintOfOther.labels.forEach((rect) => { if (rectsOverlap(label, rect)) blame(other.id) })
+        footprintOfOther.segments.forEach((segment) => {
+          if (segmentHitsRect(shiftSegment(segment, 1), label)) blame(other.id)
+        })
+      }))
+      // The owner's own attributes must not collide with each other either.
+      footprints.forEach((sibling, siblingIndex) => {
+        if (siblingIndex === index) return
+        sibling.labels.forEach((rect) => { if (siblingIndex > index && rectsOverlap(label, rect)) count += 1 })
+        sibling.segments.forEach((segment) => { if (segmentHitsRect(shiftSegment(segment, 1), label)) count += 1 })
+      })
+    })
+  })
+  stems.forEach((stem) => {
+    scene.shapes.forEach((shape) => { if (shape.id !== ownerId && shapeHitsSegment(shape, stem)) count += 1 })
+    others.forEach((other) => other.footprints.forEach((footprintOfOther) => footprintOfOther.labels.forEach((rect) => {
+      if (segmentHitsRect(stem, rect)) blame(other.id)
+    })))
+  })
+  return { count, partners }
+}
+
+type OwnerPlan = {
+  owner: OwnerGeometry
+  sides: Record<string, AttributeSide>
+  connectorSides: Partial<Record<AttributeSide, number>>
+}
+
+type Evaluation = { collisions: number; total: number; partners: Set<string> }
+
+/** Move attributes between sides, or restack a north/south side, while
+ * that strictly reduces collisions. A side that carries a connector, any
+ * change from the allocated side and a staircase instead of the pyramid
+ * carry small penalties so stable, conventional layouts win ties.
+ *
+ * When no single change helps an owner, a change that merely trades its
+ * collision for one with a neighbouring owner is tried together with that
+ * neighbour's best response, and kept when the pair improves. */
+export function resolveAttributeCollisions(
+  plans: OwnerPlan[],
+  scene: CollisionScene,
+  font: 'serif' | 'sans' = 'serif',
+): Map<string, AttributeArrangement> {
+  const byId = new Map(plans.map((plan) => [plan.owner.id, plan]))
+  const arrangements = new Map<string, AttributeArrangement>(plans.map((plan) =>
+    [plan.owner.id, { sides: { ...plan.sides }, stacking: PYRAMIDS }]))
+  const footprintsFor = (plan: OwnerPlan, arrangement: AttributeArrangement) =>
+    ownerAttributeGeometries(plan.owner, arrangement.sides, arrangement.stacking)
+      .map((projected) => attributeFootprint(projected, font))
+  const current = new Map(plans.map((plan) => [plan.owner.id, footprintsFor(plan, arrangements.get(plan.owner.id)!)]))
+  const othersOf = (id: string): OwnerFootprints[] => plans.flatMap((plan) =>
+    plan.owner.id === id ? [] : [{ id: plan.owner.id, footprints: current.get(plan.owner.id)! }])
+  const evaluate = (plan: OwnerPlan, arrangement: AttributeArrangement, footprints: Footprint[]): Evaluation => {
+    const { count, partners } = ownerCollisions(plan.owner.id, footprints, scene, othersOf(plan.owner.id))
+    const penalties = plan.owner.attributes.reduce((sum, attribute) => {
+      const side = arrangement.sides[attribute.id]
+      return sum
+        + ((plan.connectorSides[side] ?? 0) ? 0.6 : 0)
+        + (side !== plan.sides[attribute.id] ? 0.05 : 0)
+    }, 0)
+      + (arrangement.stacking.north === 'pyramid' ? 0 : 0.02)
+      + (arrangement.stacking.south === 'pyramid' ? 0 : 0.02)
+    return { collisions: count, total: count + penalties, partners }
+  }
+  const STACKINGS: AttributeStacking[] = ['pyramid', 'start', 'end']
+  const candidatesFor = (plan: OwnerPlan, arrangement: AttributeArrangement): AttributeArrangement[] => [
+    ...(['north', 'south'] as const).flatMap((side) => STACKINGS
+      .filter((stacking) => arrangement.stacking[side] !== stacking)
+      .map((stacking) => ({ ...arrangement, stacking: { ...arrangement.stacking, [side]: stacking } }))),
+    ...plan.owner.attributes.flatMap((attribute) => SIDES
+      .filter((side) => arrangement.sides[attribute.id] !== side)
+      .map((side) => ({ ...arrangement, sides: { ...arrangement.sides, [attribute.id]: side } }))),
+  ]
+  const apply = (id: string, arrangement: AttributeArrangement, footprints: Footprint[]) => {
+    arrangements.set(id, arrangement)
+    current.set(id, footprints)
+  }
+  const evaluateCurrent = (plan: OwnerPlan) =>
+    evaluate(plan, arrangements.get(plan.owner.id)!, current.get(plan.owner.id)!)
+
+  /** Greedy hill-climb of one owner; returns whether anything changed. */
+  const improve = (plan: OwnerPlan): boolean => {
+    let changed = false
+    let best = evaluateCurrent(plan)
+    let improved = true
+    while (improved && best.collisions > 0) {
+      improved = false
+      for (const trial of candidatesFor(plan, arrangements.get(plan.owner.id)!)) {
+        const footprints = footprintsFor(plan, trial)
+        const candidate = evaluate(plan, trial, footprints)
+        if (candidate.total < best.total - 1e-9 && candidate.collisions <= best.collisions) {
+          apply(plan.owner.id, trial, footprints)
+          best = candidate
+          improved = true
+          changed = true
+          if (best.collisions === 0) break
+        }
+      }
+    }
+    return changed
+  }
+
+  /** Try trades: accept a tie for this owner when its new partners can then
+   * rearrange so the owner and those partners collide less overall. */
+  const trade = (plan: OwnerPlan): boolean => {
+    const before = evaluateCurrent(plan)
+    if (before.collisions === 0) return false
+    for (const trial of candidatesFor(plan, arrangements.get(plan.owner.id)!)) {
+      const footprints = footprintsFor(plan, trial)
+      const candidate = evaluate(plan, trial, footprints)
+      if (candidate.collisions > before.collisions || candidate.partners.size === 0) continue
+      const involved = [...new Set([...before.partners, ...candidate.partners])]
+        .map((id) => byId.get(id)).filter((partner): partner is OwnerPlan => Boolean(partner))
+      const saved = new Map([plan, ...involved].map((owner) => [owner.owner.id, {
+        arrangement: arrangements.get(owner.owner.id)!, footprints: current.get(owner.owner.id)!,
+      }]))
+      const sum = () => [plan, ...involved].reduce((total, owner) => total + evaluateCurrent(owner).collisions, 0)
+      const baseline = sum()
+      apply(plan.owner.id, trial, footprints)
+      involved.forEach((partner) => improve(partner))
+      improve(plan)
+      if (sum() < baseline) return true
+      saved.forEach((state, id) => apply(id, state.arrangement, state.footprints))
+    }
+    return false
+  }
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false
+    plans.forEach((plan) => { if (plan.owner.attributes.length && improve(plan)) changed = true })
+    plans.forEach((plan) => { if (plan.owner.attributes.length && trade(plan)) changed = true })
+    if (!changed) break
+  }
+  return arrangements
+}
+
+const arrangementCache = new WeakMap<Diagram, Map<string, AttributeArrangement>>()
+
+/** Shapes and connector routes that attribute labels must stay clear of.
+ * Routes mirror the participant/hierarchy edges emitted by renderDiagram. */
+function collisionScene(
+  diagram: Diagram,
+  entityPositions: Map<string, Point>,
+  relationshipPositions: Map<string, Point>,
+  generalizationPositions: Map<string, Point>,
+  entityWidths: Map<string, number>,
+): CollisionScene {
+  const entityBox = (id: string): Rect | undefined => {
+    const position = entityPositions.get(id)
+    const width = entityWidths.get(id)
+    return position && width ? { x: position.x, y: position.y, width, height: ENTITY_SIZE.height } : undefined
+  }
+  const boxOf = (position: Point, size: { width: number; height: number }): Rect => ({ ...position, ...size })
+  const sidePoint = (rect: Rect, side: AttributeSide): Point => side === 'north'
+    ? { x: rect.x + rect.width / 2, y: rect.y }
+    : side === 'south'
+      ? { x: rect.x + rect.width / 2, y: rect.y + rect.height }
+      : side === 'east'
+        ? { x: rect.x + rect.width, y: rect.y + rect.height / 2 }
+        : { x: rect.x, y: rect.y + rect.height / 2 }
+  const rectCenter = (rect: Rect) => center({ x: rect.x, y: rect.y }, rect.width, rect.height)
+  const connectors: Segment[] = []
+  const route = (from: Rect, to: Rect, straight = false) => {
+    const fromSide = sideFor(rectCenter(from), rectCenter(to))
+    const toSide = oppositeSide(fromSide)
+    const start = sidePoint(from, fromSide)
+    const end = sidePoint(to, toSide)
+    const points = straight ? [start, end] : orthogonalRoute(start, end, positionForSide(fromSide), positionForSide(toSide))
+    points.slice(1).forEach((point, index) => connectors.push({ from: points[index], to: point }))
+  }
+
+  const shapes: SceneShape[] = []
+  diagram.entities.forEach((entity) => {
+    const rect = entityBox(entity.id)
+    if (rect) shapes.push({ id: entity.id, rect })
+  })
+  diagram.relationships.forEach((relationship) => {
+    if (isDirectStrongWeakRelationship(diagram, relationship)) {
+      const [first, second] = relationship.participants.map((participant) => entityBox(participant.entityId))
+      if (first && second) route(first, second)
+      return
+    }
+    const position = relationshipPositions.get(relationship.id)
+    if (!position) return
+    const rect = boxOf(position, RELATION_SIZE)
+    shapes.push({ id: relationship.id, rect, diamond: true })
+    relationship.participants.forEach((participant) => {
+      const entity = entityBox(participant.entityId)
+      if (entity) route(entity, rect)
+    })
+  })
+  ;(diagram.generalizations ?? []).forEach((generalization) => {
+    const position = generalizationPositions.get(generalization.id)
+    const supertype = entityBox(generalization.supertypeId)
+    if (!position || !supertype) return
+    const rect = boxOf(position, GENERALIZATION_SIZE)
+    shapes.push({ id: generalization.id, rect })
+    route(supertype, rect, true)
+    generalization.subtypeIds.forEach((subtypeId) => {
+      const subtype = entityBox(subtypeId)
+      if (subtype) route(rect, subtype)
+    })
+  })
+  return { shapes, connectors }
+}
+
 /** Projects semantic data into a disposable React Flow graph. Attribute
  * positions are always derived here; no attribute coordinates are persisted. */
 export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDiagram {
@@ -719,25 +1130,37 @@ export function renderDiagram(diagram: Diagram, selectedId?: string): RenderedDi
   }
 
   const assignments = view.attributeLayout ?? {}
+  // Hover and selection re-render the same diagram object; the arrangement
+  // depends only on the diagram, so the collision search runs once per edit.
+  const arrangements = arrangementCache.get(diagram) ?? resolveAttributeCollisions(
+    owners.map((owner) => ({
+      owner,
+      sides: allocateAttributeSides(owner.attributes, assignments, occupied(owner.id)),
+      connectorSides: connectionOccupied.get(owner.id) ?? {},
+    })),
+    collisionScene(diagram, entityPositions, relationshipPositions, generalizationPositions, entityWidths),
+    font,
+  )
+  arrangementCache.set(diagram, arrangements)
   diagram.entities.forEach((entity) => {
-    const sides = allocateAttributeSides(entity.attributes, assignments, occupied(entity.id))
+    const { sides, stacking } = arrangements.get(entity.id)!
     const owner: OwnerGeometry = {
       kind: 'entity', id: entity.id, position: entityPositions.get(entity.id)!,
       width: entityWidths.get(entity.id)!, height: ENTITY_SIZE.height, attributes: entity.attributes,
     }
-    const projected = ownerAttributeGeometries(owner, sides)
+    const projected = ownerAttributeGeometries(owner, sides, stacking)
     const node = nodes.find((candidate) => candidate.id === nodeId('entity', entity.id))
     if (node) node.data.attributeHandles = handlesFor(owner, projected)
     ownerAttributes(owner, selectedId, projected, nodes, edges)
   })
   diagram.relationships.forEach((relationship) => {
     if (isDirectStrongWeakRelationship(diagram, relationship)) return
-    const sides = allocateAttributeSides(relationship.attributes, assignments, occupied(relationship.id))
+    const { sides, stacking } = arrangements.get(relationship.id)!
     const owner: OwnerGeometry = {
       kind: 'relationship', id: relationship.id, position: relationshipPositions.get(relationship.id)!,
       ...RELATION_SIZE, attributes: relationship.attributes,
     }
-    const projected = ownerAttributeGeometries(owner, sides)
+    const projected = ownerAttributeGeometries(owner, sides, stacking)
     const node = nodes.find((candidate) => candidate.id === nodeId('relationship', relationship.id))
     if (node) node.data.attributeHandles = handlesFor(owner, projected)
     ownerAttributes(owner, selectedId, projected, nodes, edges)
