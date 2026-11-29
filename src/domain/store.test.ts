@@ -122,6 +122,34 @@ describe('modelo semántico del diagrama', () => {
     expect(state().canUndo).toBe(false)
   })
 
+  it('deletes a stored diagram and opens the next one when it was open', () => {
+    const first = state().createDiagram()
+    state().setDiagramName('Primero')
+    const second = state().createDiagram()
+    state().setDiagramName('Segundo')
+    expect(state().diagram.id).toBe(second)
+
+    expect(state().deleteDiagram(first)).toBe(true)
+    expect(state().diagram.id).toBe(second)
+    expect(state().diagrams.some((item) => item.id === first)).toBe(false)
+
+    expect(state().deleteDiagram(second)).toBe(true)
+    expect(state().diagram.id).not.toBe(second)
+    expect(state().diagrams.some((item) => item.id === second)).toBe(false)
+    expect(state().diagrams[0].id).toBe(state().diagram.id)
+    expect(state().canUndo).toBe(false)
+    expect(state().deleteDiagram('missing')).toBe(false)
+  })
+
+  it('always keeps one diagram after deleting the last one', () => {
+    useDiagramStore.setState({ diagrams: [state().diagram] })
+    const only = state().diagram.id
+    expect(state().deleteDiagram(only)).toBe(true)
+    expect(state().diagrams).toHaveLength(1)
+    expect(state().diagram.id).not.toBe(only)
+    expect(state().diagram.entities).toHaveLength(0)
+  })
+
   it('al borrar una entidad elimina sus relaciones y posiciones asociadas', () => {
     const professorId = state().createEntity('PROFESSOR')
     const courseId = state().createEntity('COURSE')

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { GRID_SIZE } from '../../domain/layout'
 import type { AttributeSide, Diagram } from '../../domain/types'
 import { createSampleDiagram } from '../../domain/sample'
-import { cardinalityLabelPosition, offsetConnectionPoint, orthogonalRoute } from './ConnectorEdge'
+import { cardinalityLabelPosition, cardinalityLabelSize, offsetConnectionPoint, orthogonalRoute } from './ConnectorEdge'
 import { connectionHandleBox, STATIC_HANDLE_SIDES, positionForSide, staticHandleId } from './handles'
 import {
   ATTRIBUTE_SIZE,
@@ -567,7 +567,7 @@ describe('renderDiagram / Chen-stem', () => {
       .not.toBe('east')
   })
 
-  it('routes every connector orthogonally and centers cardinality along the route', () => {
+  it('routes every connector orthogonally', () => {
     const routes = [
       orthogonalRoute({ x: 0, y: 0 }, { x: 100, y: 0 }, Position.Right, Position.Left),
       orthogonalRoute({ x: 0, y: 0 }, { x: 100, y: 80 }, Position.Right, Position.Left),
@@ -578,10 +578,75 @@ describe('renderDiagram / Chen-stem', () => {
       expect(point.x === previous.x || point.y === previous.y).toBe(true)
     }))
     expect(routes[0]).toEqual([{ x: 0, y: 0 }, { x: 100, y: 0 }])
-    expect(cardinalityLabelPosition(routes[0])).toEqual({ x: 50, y: -12 })
-    expect(cardinalityLabelPosition(orthogonalRoute(
-      { x: 0, y: 0 }, { x: 100, y: 80 }, Position.Bottom, Position.Left,
-    ))).toEqual({ x: 10, y: 68 })
+  })
+
+  describe('cardinality label placement', () => {
+    type Box = { left: number; right: number; top: number; bottom: number }
+    const labelBox = (center: { x: number; y: number }, text = '(0,n)'): Box => {
+      const { width, height } = cardinalityLabelSize(text)
+      return {
+        left: center.x - width / 2, right: center.x + width / 2,
+        top: center.y - height / 2, bottom: center.y + height / 2,
+      }
+    }
+    const overlaps = (a: Box, b: Box) =>
+      a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    const crossesSegment = (box: Box, start: { x: number; y: number }, end: { x: number; y: number }) => {
+      const segment: Box = {
+        left: Math.min(start.x, end.x), right: Math.max(start.x, end.x),
+        top: Math.min(start.y, end.y), bottom: Math.max(start.y, end.y),
+      }
+      return box.left <= segment.right && segment.left <= box.right
+        && box.top <= segment.bottom && segment.top <= box.bottom
+    }
+
+    it('places a horizontal label beside the source node, off the connector', () => {
+      // Entity occupies x <= 0; diamond starts at x = 200.
+      const route = [{ x: 0, y: 50 }, { x: 200, y: 50 }]
+      const box = labelBox(cardinalityLabelPosition(route, 'start'))
+      expect(box.left).toBeGreaterThan(0)
+      expect(box.bottom).toBeLessThan(50)
+      expect(box.right).toBeLessThan(100)
+    })
+
+    it('keeps vertical labels clear of the line and the node above', () => {
+      const route = [{ x: 100, y: 0 }, { x: 100, y: 160 }]
+      const box = labelBox(cardinalityLabelPosition(route, 'start'))
+      expect(box.left).toBeGreaterThan(100)
+      expect(box.top).toBeGreaterThan(0)
+    })
+
+    it('places the label away from the first elbow', () => {
+      const route = orthogonalRoute({ x: 0, y: 0 }, { x: 100, y: 80 }, Position.Right, Position.Top)
+      const box = labelBox(cardinalityLabelPosition(route, 'start'))
+      route.slice(1).forEach((point, index) => {
+        expect(crossesSegment(box, route[index], point)).toBe(false)
+      })
+      const upward = orthogonalRoute({ x: 0, y: 80 }, { x: 100, y: 0 }, Position.Right, Position.Bottom)
+      const upwardBox = labelBox(cardinalityLabelPosition(upward, 'start'))
+      upward.slice(1).forEach((point, index) => {
+        expect(crossesSegment(upwardBox, upward[index], point)).toBe(false)
+      })
+    })
+
+    it('keeps both labels of a direct connector apart and next to their own entity', () => {
+      const route = [{ x: 0, y: 0 }, { x: 240, y: 0 }]
+      const source = labelBox(cardinalityLabelPosition(route, 'start'))
+      const target = labelBox(cardinalityLabelPosition(route, 'end'))
+      expect(overlaps(source, target)).toBe(false)
+      expect(source.left).toBeGreaterThan(0)
+      expect(target.right).toBeLessThan(240)
+    })
+
+    it('separates the labels of a recursive pair', () => {
+      const upper = [{ x: 0, y: -24 }, { x: 200, y: -24 }]
+      const lower = [{ x: 0, y: 24 }, { x: 200, y: 24 }]
+      const upperBox = labelBox(cardinalityLabelPosition(upper, 'start', '(0,n)', -1))
+      const lowerBox = labelBox(cardinalityLabelPosition(lower, 'start', '(0,n)', 1))
+      expect(overlaps(upperBox, lowerBox)).toBe(false)
+      expect(crossesSegment(upperBox, lower[0], lower[1])).toBe(false)
+      expect(crossesSegment(lowerBox, upper[0], upper[1])).toBe(false)
+    })
   })
 
   it('projects compound attribute components as branches from their parent', () => {

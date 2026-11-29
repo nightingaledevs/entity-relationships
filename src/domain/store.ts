@@ -80,6 +80,9 @@ export type DiagramStore = {
   setSelection: (selection: SemanticSelection) => void
   openDiagram: (id: string) => boolean
   createDiagram: () => string
+  /** Remove a diagram from the library. Deleting the open diagram opens the
+   * most recent remaining one, or a blank diagram when none remain. */
+  deleteDiagram: (id: string) => boolean
   importDiagram: (diagram: Diagram) => string
   setDiagramName: (name: string) => void
   createEntity: (name: string, kind?: Entity['kind'], position?: Point) => string
@@ -533,6 +536,30 @@ export const useDiagramStore = create<InternalStore>((set, get) => {
       })
       persistDiagrams(diagrams)
       return next.id
+    },
+
+    deleteDiagram: (id) => {
+      const state = get()
+      if (!state.diagrams.some((item) => item.id === id)) return false
+      const remaining = state.diagrams.filter((item) => item.id !== id)
+      if (state.diagram.id !== id) {
+        set({ diagrams: remaining })
+        persistDiagrams(remaining)
+        return true
+      }
+      const next = remaining[0] ? cloneDiagram(remaining[0]) : createBlankDiagram()
+      const diagrams = remaining.length ? remaining : [next]
+      set({
+        diagram: next,
+        diagrams,
+        selection: null,
+        past: [],
+        future: [],
+        canUndo: false,
+        canRedo: false,
+      })
+      persistDiagrams(diagrams)
+      return true
     },
 
     importDiagram: (diagram) => {
