@@ -511,6 +511,14 @@ function EditorApp() {
     }
   }, [store])
 
+  const deleteStoredDiagram = useCallback((id: string) => {
+    const target = useDiagramStore.getState().diagrams.find((item: Diagram) => item.id === id)
+    if (!target) return
+    const name = target.name || 'Diagrama sin título'
+    if (!window.confirm(`¿Eliminar «${name}»? Esta acción no se puede deshacer.`)) return
+    if (store.deleteDiagram(id)) setToast('Diagrama eliminado')
+  }, [store])
+
   const createNewDiagram = useCallback(() => {
     store.createDiagram()
     setSelectorOpen(false)
@@ -720,9 +728,9 @@ function EditorApp() {
       {sheet === 'relationshipEdit' && selectedRelationship && <RelationshipEditor relationship={selectedRelationship} draft={draftRelationshipId === selectedRelationship.id} store={store} onDone={finishRelationshipEdit} />}
       {sheet === 'cardinality' && selectedRelationship && <CardinalityEditor relationship={selectedRelationship} entities={diagram.entities} store={store} onDone={() => setSheet(null)} />}
       {sheet === 'generalization' && <GeneralizationEditor generalization={selectedGeneralization} initialSupertype={selectedEntity} entities={diagram.entities} store={store} onDone={() => setSheet(null)} />}
-      {sheet === 'library' && <DiagramLibrary currentId={diagram.id} diagrams={diagrams} onSelect={openStoredDiagram} onCreate={createNewDiagram} />}
+      {sheet === 'library' && <DiagramLibrary currentId={diagram.id} diagrams={diagrams} onSelect={openStoredDiagram} onDelete={deleteStoredDiagram} onCreate={createNewDiagram} />}
       {sheet === 'export' && <ExportDiagramPanel diagram={diagram} rf={rf} store={store} onClose={() => setSheet(null)} onToast={setToast} />}
-      {sheet === 'menu' && <DiagramMenu diagram={diagram} view={diagram.view} store={store} onClose={() => setSheet(null)} onToast={setToast} />}
+      {sheet === 'menu' && <DiagramMenu diagram={diagram} view={diagram.view} store={store} onClose={() => setSheet(null)} onToast={setToast} onDeleteDiagram={() => { setSheet(null); deleteStoredDiagram(diagram.id) }} />}
     </DialogScreen>}
   </main>
 }
@@ -762,27 +770,37 @@ function DiagramSelector({ currentId, diagrams, onSelect, onSeeMore, onCreate }:
   </div>
 }
 
-function DiagramLibrary({ currentId, diagrams, onSelect, onCreate }: {
+function DiagramLibrary({ currentId, diagrams, onSelect, onDelete, onCreate }: {
   currentId: string
   diagrams: Diagram[]
   onSelect: (id: string) => void
+  onDelete: (id: string) => void
   onCreate: () => void
 }) {
   return <div className="library-stack dialog-stack">
     <p className="library-intro">Elige un diagrama para continuar trabajando en él.</p>
-    <div className="library-list" role="listbox" aria-label="Todos los diagramas">
-      {diagrams.map((item) => <button
-        type="button"
-        className={`library-diagram${item.id === currentId ? ' is-current' : ''}`}
-        key={item.id}
-        role="option"
-        aria-selected={item.id === currentId}
-        onClick={() => onSelect(item.id)}
-      >
-        <span className="library-diagram-mark" aria-hidden="true"><LayoutList size={17} /></span>
-        <span className="library-diagram-copy"><strong>{item.name || 'Diagrama sin título'}</strong><small>{diagramSummary(item)}</small></span>
-        {item.id === currentId ? <Check size={17} aria-label="Diagrama actual" /> : <ChevronRight size={17} />}
-      </button>)}
+    <div className="library-list" role="list" aria-label="Todos los diagramas">
+      {diagrams.map((item) => <div className={`library-row${item.id === currentId ? ' is-current' : ''}`} key={item.id} role="listitem">
+        <button
+          type="button"
+          className={`library-diagram${item.id === currentId ? ' is-current' : ''}`}
+          aria-current={item.id === currentId ? 'true' : undefined}
+          onClick={() => onSelect(item.id)}
+        >
+          <span className="library-diagram-mark" aria-hidden="true"><LayoutList size={17} /></span>
+          <span className="library-diagram-copy"><strong>{item.name || 'Diagrama sin título'}</strong><small>{diagramSummary(item)}</small></span>
+          {item.id === currentId ? <Check size={17} aria-label="Diagrama actual" /> : <ChevronRight size={17} />}
+        </button>
+        <button
+          type="button"
+          className="library-delete"
+          onClick={() => onDelete(item.id)}
+          aria-label={`Eliminar ${item.name || 'Diagrama sin título'}`}
+          title="Eliminar diagrama"
+        >
+          <Trash2 size={17} />
+        </button>
+      </div>)}
     </div>
     <button type="button" className="library-create primary-button" onClick={onCreate}><FilePlus2 size={17} />Nuevo diagrama</button>
   </div>
@@ -1067,11 +1085,11 @@ function AppearanceEditor({ view, store, onDone }: any) {
   return <div className="appearance-stack dialog-stack"><p className="section-kicker">Estilo del diagrama</p><div className="theme-grid">{([['academic', 'Académico', 'paper'], ['warm', 'Cálido', 'warm'], ['modern', 'Moderno', 'modern']] as const).map(([id, label, klass]) => <button type="button" className={`theme-card ${view.theme === id ? 'selected' : ''}`} key={id} onClick={() => store.setTheme(id)}><span className={`theme-preview ${klass}`}><b /><i /></span><span>{label}</span></button>)}</div><div className="layout-mode-section"><p className="section-kicker">Distribución</p><div className="segmented layout-mode-toggle" role="group" aria-label="Modo de distribución del diagrama"><button type="button" className={layoutMode === 'structured' ? 'active' : ''} aria-pressed={layoutMode === 'structured'} onClick={() => store.setLayoutMode('structured')}>Estructurado</button><button type="button" className={layoutMode === 'freeform' ? 'active' : ''} aria-pressed={layoutMode === 'freeform'} onClick={() => store.setLayoutMode('freeform')}>Libre</button></div><p className="layout-mode-help">Estructurado ajusta entidades y relaciones a una cuadrícula de 24 px.</p></div><div className="cardinality-placement-section"><p className="section-kicker">Ubicación de cardinalidad</p><div className="segmented cardinality-placement-toggle" role="group" aria-label="Ubicación de las cardinalidades"><button type="button" className={cardinalityPlacement === 'near-entity' ? 'active' : ''} aria-pressed={cardinalityPlacement === 'near-entity'} onClick={() => store.setCardinalityPlacement('near-entity')}>Junto a su entidad</button><button type="button" className={cardinalityPlacement === 'opposite-entity' ? 'active' : ''} aria-pressed={cardinalityPlacement === 'opposite-entity'} onClick={() => store.setCardinalityPlacement('opposite-entity')}>En el extremo opuesto</button></div><p className="layout-mode-help">Cambia qué cardinalidad aparece en cada extremo.</p></div><div className="custom-toggle"><span>Colores personalizados</span><small>Opcional</small></div><div className="color-fields">{([['background', 'Fondo'], ['entity', 'Entidad'], ['relationship', 'Relación'], ['ink', 'Tinta']] as const).map(([key, label]) => <label key={key}>{label}<input type="color" value={custom[key]} onChange={e => { const next = { ...custom, [key]: e.target.value }; setCustom(next); store.setTheme('custom'); store.updateCustomTheme(next) }} /></label>)}</div><label className="font-select">Tipografía<select value={custom.font} onChange={e => { const font = e.target.value as 'serif' | 'sans'; const next = { ...custom, font }; setCustom(next); store.setTheme('custom'); store.updateCustomTheme(next) }}><option value="serif">Serif académica</option><option value="sans">Sans moderna</option></select></label><button type="button" className="secondary-button full-button dialog-submit" onClick={onDone}>Listo</button></div>
 }
 
-function DiagramMenu({ diagram, view, store, onClose, onToast }: any) {
+function DiagramMenu({ diagram, view, store, onClose, onToast, onDeleteDiagram }: any) {
   const [name, setName] = useState(diagram.name)
   const rename = (e: React.FormEvent) => { e.preventDefault(); if (name.trim()) store.setDiagramName(name.trim()); onClose() }
   const reset = (mode: 'blank' | 'sample') => { if (window.confirm(mode === 'blank' ? '¿Crear un diagrama vacío? Se reemplazará el contenido actual.' : '¿Restaurar Caso 6? Se reemplazará el contenido actual.')) { store.resetDiagram(mode === 'sample' ? 'case6' : mode); onClose(); onToast('Diagrama actualizado') } }
-  return <div className="menu-stack dialog-stack"><form onSubmit={rename} className="form-stack dialog-form"><label>Nombre del diagrama<EditorTextInput value={name} onChange={e => setName(e.target.value)} /></label><button className="primary-button dialog-submit" disabled={!name.trim()}><Check size={17} />Guardar nombre</button></form><div className="menu-divider" /><button className="menu-action" onClick={() => { store.reflowAttributes(); onClose(); onToast('Atributos redistribuidos') }}><Type size={18} /><span>Redistribuir atributos</span></button><div className="shortcut-list" aria-label="Atajos de teclado"><p className="section-kicker">Atajos de teclado</p><div><kbd>E</kbd><span>Nueva entidad</span><kbd>A</kbd><span>Atributo</span></div><div><kbd>R</kbd><span>Relación</span><kbd>G</kbd><span>Generalización</span></div><div><kbd>Enter</kbd><span>Editar</span><kbd>F</kbd><span>Ajustar vista</span></div><div><kbd>⌘/Ctrl Z</kbd><span>Deshacer</span><kbd>Delete</kbd><span>Eliminar</span></div></div><div className="menu-divider" /><button className="menu-action" onClick={() => reset('blank')}><Plus size={18} /><span>Nuevo diagrama</span></button><button className="menu-action" onClick={() => reset('sample')}><SquareDashed size={18} /><span>Restaurar Caso 6</span></button><div className="menu-divider" /><AppearanceEditor view={view} store={store} onDone={onClose} /></div>
+  return <div className="menu-stack dialog-stack"><form onSubmit={rename} className="form-stack dialog-form"><label>Nombre del diagrama<EditorTextInput value={name} onChange={e => setName(e.target.value)} /></label><button className="primary-button dialog-submit" disabled={!name.trim()}><Check size={17} />Guardar nombre</button></form><div className="menu-divider" /><button className="menu-action" onClick={() => { store.reflowAttributes(); onClose(); onToast('Atributos redistribuidos') }}><Type size={18} /><span>Redistribuir atributos</span></button><div className="shortcut-list" aria-label="Atajos de teclado"><p className="section-kicker">Atajos de teclado</p><div><kbd>E</kbd><span>Nueva entidad</span><kbd>A</kbd><span>Atributo</span></div><div><kbd>R</kbd><span>Relación</span><kbd>G</kbd><span>Generalización</span></div><div><kbd>Enter</kbd><span>Editar</span><kbd>F</kbd><span>Ajustar vista</span></div><div><kbd>⌘/Ctrl Z</kbd><span>Deshacer</span><kbd>Delete</kbd><span>Eliminar</span></div></div><div className="menu-divider" /><button className="menu-action" onClick={() => reset('blank')}><Plus size={18} /><span>Nuevo diagrama</span></button><button className="menu-action" onClick={() => reset('sample')}><SquareDashed size={18} /><span>Restaurar Caso 6</span></button><button className="menu-action danger-action" onClick={onDeleteDiagram}><Trash2 size={18} /><span>Eliminar este diagrama</span></button><div className="menu-divider" /><AppearanceEditor view={view} store={store} onDone={onClose} /></div>
 }
 
 type ExportAction = 'png' | 'pdf' | 'copy'

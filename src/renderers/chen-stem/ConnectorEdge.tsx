@@ -93,34 +93,57 @@ export function offsetConnectionPoint(
   return { x: point.x + offset, y: point.y }
 }
 
-/** Position a cardinality along the routed connector and offset it from the
- * active segment so vertical and horizontal labels remain equally legible. */
-export function cardinalityLabelPosition(points: RoutePoint[], fraction = 0.5): Point {
-  if (points.length < 2) return points[0] ?? { x: 0, y: 0 }
-  const segments = points.slice(1).map((point, index) => ({
-    start: points[index],
-    end: point,
-    length: Math.hypot(point.x - points[index].x, point.y - points[index].y),
-  }))
-  const targetDistance = segments.reduce((sum, segment) => sum + segment.length, 0) * fraction
-  let traversed = 0
-  const segment = segments.find((candidate) => {
-    if (traversed + candidate.length >= targetDistance) return true
-    traversed += candidate.length
-    return false
-  }) ?? segments.at(-1)!
-  const start = segment.start
-  const next = segment.end
-  const dx = next.x - start.x
-  const dy = next.y - start.y
-  const length = segment.length || 1
-  const amount = Math.max(0, Math.min(length, targetDistance - traversed))
-  const x = start.x + (dx / length) * amount
-  const y = start.y + (dy / length) * amount
-  // The label has a padded ~18px line box. A 12px center offset leaves a
-  // small visible gap instead of letting its background touch the connector.
-  if (Math.abs(dx) >= Math.abs(dy)) return { x, y: y - 12 }
-  return { x: x + (dx >= 0 ? 12 : -12), y }
+/** Rough rendered box of a cardinality label (13px text plus 5px/2px
+ * padding). Estimated rather than measured so placement stays pure. */
+export function cardinalityLabelSize(text: string) {
+  return { width: Math.ceil(Array.from(text).length * 7.5) + 10, height: 18 }
+}
+
+/** Gap kept between a label and the node boundary / connector it annotates. */
+const LABEL_NODE_GAP = 6
+const LABEL_LINE_GAP = 3
+
+/** Anchor a cardinality beside the connector, just outside the node at one
+ * end of the route. The label box is pushed along the first segment far
+ * enough to clear the node boundary, then offset perpendicular to the
+ * segment by its own half-extent so it never sits on the line. The side is
+ * chosen away from the route's first elbow so the label does not collide
+ * with the next segment either. */
+export function cardinalityLabelPosition(
+  points: RoutePoint[],
+  end: 'start' | 'end' = 'start',
+  text = '(0,n)',
+  preferredSide?: -1 | 1,
+): Point {
+  const clean = withoutDuplicatePoints(points)
+  if (clean.length < 2) return clean[0] ?? { x: 0, y: 0 }
+  const path = end === 'start' ? clean : [...clean].reverse()
+  const [origin, next, after] = path
+  const dx = next.x - origin.x
+  const dy = next.y - origin.y
+  const length = Math.hypot(dx, dy) || 1
+  const isHorizontal = Math.abs(dx) >= Math.abs(dy)
+  const { width, height } = cardinalityLabelSize(text)
+
+  // Never travel past half the route when both ends carry a label, nor past
+  // the first segment, so the label stays next to its own node.
+  const total = path.slice(1).reduce((sum, point, index) =>
+    sum + Math.hypot(point.x - path[index].x, point.y - path[index].y), 0)
+  const desired = (isHorizontal ? width : height) / 2 + LABEL_NODE_GAP
+  const along = Math.min(desired, length, path.length === 2 ? total / 2 : length)
+  const x = origin.x + (dx / length) * along
+  const y = origin.y + (dy / length) * along
+
+  // -1 places the label above (horizontal) or left (vertical) of the line.
+  let side: -1 | 1 = preferredSide ?? -1
+  if (!preferredSide && after) {
+    const turn = isHorizontal ? after.y - next.y : after.x - next.x
+    if (turn !== 0) side = turn > 0 ? -1 : 1
+  } else if (!preferredSide && !isHorizontal) {
+    side = 1
+  }
+  if (isHorizontal) return { x, y: y + side * (height / 2 + LABEL_LINE_GAP) }
+  return { x: x + side * (width / 2 + LABEL_LINE_GAP), y }
 }
 
 export function ConnectorEdge({
@@ -133,11 +156,12 @@ export function ConnectorEdge({
   const cardinality = data?.connectorKind === 'participant' && data.cardinality
     ? data.cardinalityPending ? '(?)' : cardinalityLabel(data.cardinality)
     : undefined
-  const label = cardinality ? cardinalityLabelPosition(points, data?.targetCardinality ? 0.33 : 0.5) : undefined
+  const recursiveSide = recursiveOffset ? (recursiveOffset > 0 ? 1 : -1) : undefined
+  const label = cardinality ? cardinalityLabelPosition(points, 'start', cardinality, recursiveSide) : undefined
   const targetCardinality = data?.connectorKind === 'participant' && data.targetCardinality
     ? data.cardinalityPending ? '(?)' : cardinalityLabel(data.targetCardinality)
     : undefined
-  const targetLabel = targetCardinality ? cardinalityLabelPosition(points, 0.67) : undefined
+  const targetLabel = targetCardinality ? cardinalityLabelPosition(points, 'end', targetCardinality) : undefined
 
   return (
     <>
